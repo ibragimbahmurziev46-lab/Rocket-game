@@ -9,7 +9,6 @@
     "verify:retarget": "node scripts/verify-retarget.mjs",
     "verify:defense": "node scripts/verify-defense.mjs",
     "verify:modes": "node scripts/verify-modes.mjs",
-    "verify:net": "node scripts/verify-net.mjs",
     "preview": "vite preview",
     "icons": "node scripts/make-icons.mjs",
     "deploy": "vite build --mode pages && gh-pages -d dist",
@@ -17,7 +16,6 @@
     "app:build": "vite build --mode electron && electron-builder --win"
   },
   "dependencies": {
-    "peerjs": "^1.5.5",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
   },

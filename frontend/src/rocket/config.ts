@@ -3,8 +3,6 @@
 
 export type Mode = 'chase' | 'build' | 'range' | 'defense';
 export type PlaceTool = 'target' | 'wall' | 'erase';
-/* Сетевые игроки: p1 — хост, p2 — гость. В одиночной игре всё принадлежит p1. */
-export type PlayerId = 'p1' | 'p2';
 export type ObjKind = 'target' | 'wall';
 export type ThemeKey = 'neon' | 'magma' | 'plasma' | 'emerald';
 
@@ -175,8 +173,6 @@ export interface SceneObject {
   hp: number; maxHp: number;
   flash: number;
   born: number;
-  /* Кто поставил объект в сетевой игре; в соло не задан (считается p1). */
-  owner?: PlayerId;
 }
 
 
@@ -280,15 +276,6 @@ export interface Rocket {
   powered: boolean;
   drift: number;
   spin: number;
-
-  /* Владелец ракеты в сетевой игре; в соло не задан (считается p1). */
-  owner?: PlayerId;
-
-  /*
-   * Гость не считает физику: сюда пишется последняя позиция из снимка хоста,
-   * а рендер плавно догоняет её между пакетами (20 Гц).
-   */
-  netTarget?: { x: number; y: number; angle: number };
 
   // --- поля истребителя: ОБЯЗАТЕЛЬНО с "?" ---
   ignitionTimer?: number;
