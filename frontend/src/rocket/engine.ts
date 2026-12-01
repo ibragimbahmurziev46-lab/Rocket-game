@@ -9,11 +9,17 @@ import {
   clamp, normAngle, rand, segCircle, segRect,
   type Boom, type DefenseEnemy, type DefenseEnemyKind, type DefenseEnemyShot,
   type DefenseMissile, type Dust, type Fighter, type Hardpoint,
-  type Mode, type ObjKind, type Particle, type RangeMissile, type RangeMotion,
-  type RangeTarget, type RangeTargetKind, type Rocket, type SceneObject,
+  type Mode, type ObjKind, type Particle, type PlaceTool, type RangeMissile, type RangeMotion,
+  type RangeTarget, type RangeTargetKind, type PlayerId, type Rocket, type SceneObject,
   type ScorePopup, type Settings, type Shell, type Theme, type ThemeKey,
 } from './config';
 import { RocketAudio } from './audio';
+import {
+  fitField, NET_FIELD_H, NET_FIELD_W, NET_MAX_OBJECTS, NET_PROTOCOL_VERSION,
+  type NetClientCommand, type NetFx,
+  type NetRocketState, type NetSceneKeyframe, type NetSceneObject, type NetSettings,
+  type NetSinks, type NetSnapshot, type NetView, mergeHostSettings, pickNetSettings,
+} from './net/protocol';
 import {
   cassetteAimPoint, createCiws, createEscorts, createModules, damageModuleAt, defenseRouteFor,
   isModuleOnline, moduleAtPoint, moduleById, moduleReadout, moduleWorld, pickCiwsTarget,
@@ -62,6 +68,9 @@ export interface HudState {
   flying: number;
   wrecks: number;
   hits: number;
+  /* Раздельные счётчики попаданий сетевых игроков (в соло p2 всегда 0). */
+  hitsP1: number;
+  hitsP2: number;
   collisions: number;
   fps: number;
   speed: number;
@@ -201,6 +210,7 @@ export class RocketEngine {
     ty: number;
     targetId: number | null;
     t: number;
+    player: PlayerId;
   }[] = [];
 
   /* ---------- Тир / ПВО ---------- */
@@ -283,6 +293,22 @@ export class RocketEngine {
   private hudTimer = 0;
   private cursor = { x: 0, y: 0, inside: false, known: false };
 
+  /* ---------- Сетевая игра ---------- */
+  private netRole: 'solo' | 'host' | 'guest' = 'solo';
+  private netSinks: NetSinks | null = null;
+  /* Общее 16:9 поле: хост и гость считают мир в одних и тех же координатах. */
+  private netField: NetView | null = null;
+  /* Курсор гостя на экране хоста и курсор хоста на экране гостя. */
+  private netGuestCursor = { x: 0, y: 0, inside: false, known: false };
+  private netHostCursor = { x: 0, y: 0, inside: false, known: false };
+  private netHits: [number, number] = [0, 0];
+  private hitsP2Chase = 0;
+  private hitsP2Build = 0;
+  private sceneSeq = 0;
+  private netSceneSeq = 0;
+  private netObjectLimitToastAt = -Infinity;
+  private fighterNetTarget: { x: number; y: number; angle: number; bank: number } | null = null;
+
   constructor(
     canvas: HTMLCanvasElement,
     container: HTMLElement,
@@ -355,6 +381,11 @@ export class RocketEngine {
         }
       }
     }
+
+    // Хост транслирует гостю только сетевые поля (см. NetSettings).
+    if (this.netRole === 'host') {
+      this.netSinks?.onSettings?.(pickNetSettings(next));
+    }
   }
 
   unlockAudio() { this.audio.unlock(); }
@@ -372,22 +403,375 @@ export class RocketEngine {
     return this.paused;
   }
 
-  /* Камера фиксирована: колесо больше не меняет масштаб сцены. */
+  /* ---------- Сетевое API ---------- */
+
+  /* Смена роли переключает мир на общее поле 1600x900 и режим симуляции. */
+  setNetRole(role: 'host' | 'guest') {
+    const next: 'solo' | 'host' | 'guest' = role === 'host' || role === 'guest' ? role : 'solo';
+    if (this.netRole === next) return;
+    this.netRole = next;
+    this.fighterNetTarget = null;
+    this.netGuestCursor.known = false;
+    this.netHostCursor.known = false;
+    // Сетевой keyframe ограничен NET_MAX_OBJECTS: лишнее из одиночной сцены
+    // отбрасываем сразу, чтобы гость и хост видели одинаковый набор.
+    if (next === 'host' && this.objects.length > NET_MAX_OBJECTS) {
+      this.objects = this.objects.slice(0, NET_MAX_OBJECTS);
+      this.sceneSeq++;
+    }
+    this.resize();
+  }
+
+  setNetSinks(sinks: NetSinks | null) {
+    this.netSinks = sinks;
+  }
+
+  /* Чистые счётчики новой комнаты: сцена и настройки остаются как есть. */
+  resetNetState() {
+    this.hitsChase = 0;
+    this.hitsBuild = 0;
+    this.hitsP2Chase = 0;
+    this.hitsP2Build = 0;
+    this.netHits = [0, 0];
+    this.collisions = 0;
+    this.netGuestCursor = { x: 0, y: 0, inside: false, known: false };
+    this.netHostCursor = { x: 0, y: 0, inside: false, known: false };
+    this.fighterNetTarget = null;
+    // -1: первый keyframe хоста применяется всегда, даже если локальная
+    // одиночная сцена успела накопить больший seq.
+    this.netSceneSeq = -1;
+  }
+
+  /* Возврат в одиночную игру: гость получает свою чистую сцену. */
+  leaveNet(wasGuest: boolean) {
+    this.netRole = 'solo';
+    this.netSinks = null;
+    this.netField = null;
+    this.netGuestCursor.known = false;
+    this.netHostCursor.known = false;
+    this.netHits = [0, 0];
+    this.hitsP2Chase = 0;
+    this.hitsP2Build = 0;
+    this.fighterNetTarget = null;
+    this.paused = false;
+    this.rockets = [];
+    this.particles = [];
+    this.booms = [];
+    this.shake = 0;
+    if (wasGuest) {
+      this.objects = [];
+      this.nextId = 1;
+      this.sceneSeq = 0;
+      this.netSceneSeq = 0;
+      this.seedScene();
+      this.sceneSeq++;
+    }
+    this.resize();
+  }
+
+  createSnapshot(): NetSnapshot {
+    const rockets: NetRocketState[] = [];
+    for (const r of this.rockets) {
+      rockets.push([
+        r.id, r.x, r.y, r.angle, r.speed,
+        r.powered ? 1 : 0,
+        Number.isFinite(r.fuel) ? r.fuel : -1,
+        Number.isFinite(r.maxFuel) ? r.maxFuel : -1,
+        r.life, r.drift,
+        r.owner === 'p2' ? 2 : 1,
+        r.hardpointId != null ? 1 : 0,
+        isIgniting(r) ? 1 : 0,
+      ]);
+    }
+    const hp: [number, number][] = [];
+    for (const o of this.objects) hp.push([o.id, Math.max(0, Math.round(o.hp))]);
+    const f = this.fighter;
+    return {
+      t: Date.now(),
+      mode: this.settings.mode === 'build' ? 'build' : 'chase',
+      paused: this.paused,
+      scene: this.sceneSeq,
+      hits: [this.hitsP1Now(), this.hitsP2Now()],
+      cursor: [
+        Math.round(this.cursor.x),
+        Math.round(this.cursor.y),
+        this.cursor.inside ? 1 : 0,
+      ],
+      rockets,
+      fighter: f ? {
+        x: f.x, y: f.y, a: f.angle, b: f.bank, s: f.speed,
+        locked: f.lockedId,
+        hp: f.hardpoints.map((h) => [
+          h.side === 'left' ? 0 : h.side === 'right' ? 1 : 2,
+          h.loaded ? 1 : 0,
+          h.reloading,
+        ] as [0 | 1 | 2, 0 | 1, number]),
+      } : null,
+      hp,
+    };
+  }
+
+  getSceneSeq(): number {
+    return this.netRole === 'guest' ? this.netSceneSeq : this.sceneSeq;
+  }
+
+  createSceneKeyframe(): NetSceneKeyframe {
+    const objects: NetSceneObject[] = this.objects.map((o) => ({
+      id: o.id,
+      k: o.kind,
+      x: o.x,
+      y: o.y,
+      w: o.w,
+      h: o.h,
+      hp: Math.max(0, Math.round(o.hp)),
+      mhp: Math.max(1, Math.round(o.maxHp)),
+    }));
+    return { v: NET_PROTOCOL_VERSION, seq: this.sceneSeq, objects };
+  }
+
+  /* Возвращает true, если гость разошёлся по сцене и нужен keyframe. */
+  applyNetSnapshot(snap: NetSnapshot): boolean {
+    if (this.netRole !== 'guest') return false;
+
+    this.paused = snap.paused;
+    this.netHits = [snap.hits[0], snap.hits[1]];
+    this.netHostCursor = {
+      x: snap.cursor[0],
+      y: snap.cursor[1],
+      inside: snap.cursor[2] === 1,
+      known: true,
+    };
+
+    const byId = new Map<number, Rocket>();
+    for (const r of this.rockets) byId.set(r.id, r);
+    const alive = new Set<number>();
+    for (const rs of snap.rockets) {
+      const id = rs[0];
+      alive.add(id);
+      const owner: PlayerId = rs[10] === 2 ? 'p2' : 'p1';
+      const igniting = rs[12] === 1;
+      let r = byId.get(id);
+      if (!r) {
+        r = {
+          id,
+          x: rs[1], y: rs[2], px: rs[1], py: rs[2],
+          angle: rs[3], speed: rs[4],
+          turnRate: 0, vx: 0, vy: 0,
+          targetId: null, trailAcc: 0, life: rs[8],
+          orphan: false,
+          fuel: rs[6], maxFuel: rs[7],
+          powered: rs[5] === 1,
+          drift: rs[9], spin: 0,
+          owner,
+          hardpointId: rs[11] ? 1 : null,
+        };
+        this.rockets.push(r);
+      }
+      r.owner = owner;
+      r.speed = rs[4];
+      r.powered = rs[5] === 1;
+      r.fuel = rs[6];
+      r.maxFuel = rs[7];
+      r.life = rs[8];
+      r.drift = rs[9];
+      r.hardpointId = rs[11] ? 1 : null;
+      r.ignitionTimer = igniting ? 1 : undefined;
+      if (!igniting && r.powered) r.netTarget = { x: rs[1], y: rs[2], angle: rs[3] };
+      else { r.x = rs[1]; r.y = rs[2]; r.angle = rs[3]; r.netTarget = undefined; }
+    }
+    this.rockets = this.rockets.filter((r) => alive.has(r.id));
+
+    let needScene = snap.scene !== this.netSceneSeq;
+    const hpMap = new Map<number, number>();
+    for (const pair of snap.hp) hpMap.set(pair[0], pair[1]);
+    if (!needScene) {
+      if (this.objects.length !== snap.hp.length) needScene = true;
+      else {
+        for (const o of this.objects) {
+          if (!hpMap.has(o.id)) { needScene = true; break; }
+        }
+      }
+    }
+    for (const o of this.objects) {
+      const hp = hpMap.get(o.id);
+      if (hp === undefined) continue;
+      if (hp < o.hp) o.flash = 1;
+      o.hp = hp;
+    }
+
+    const nf = snap.fighter;
+    if (nf) {
+      if (!this.fighter) this.buildFighter();
+      const f = this.fighter;
+      if (f) {
+        f.lockedId = nf.locked;
+        this.fighterNetTarget = { x: nf.x, y: nf.y, angle: nf.a, bank: nf.b };
+        for (let i = 0; i < nf.hp.length && i < f.hardpoints.length; i++) {
+          const h = nf.hp[i];
+          const part = f.hardpoints[i];
+          part.loaded = h[1] === 1;
+          part.reloading = h[2];
+        }
+      }
+    } else {
+      this.fighter = null;
+      this.fighterNetTarget = null;
+    }
+
+    return needScene;
+  }
+
+  applyNetScene(keyframe: NetSceneKeyframe) {
+    if (this.netRole !== 'guest') return;
+    this.objects = keyframe.objects.map((o) => ({
+      id: o.id,
+      kind: o.k,
+      x: o.x,
+      y: o.y,
+      w: o.w,
+      h: o.h,
+      hp: o.hp,
+      maxHp: Math.max(1, o.mhp),
+      flash: 0,
+      born: this.time,
+    }));
+    this.netSceneSeq = keyframe.seq;
+  }
+
+  /* Эффекты хоста: гость дорисовывает взрывы и озвучивает события локально. */
+  applyNetFx(events: NetFx[]) {
+    if (this.netRole !== 'guest') return;
+    for (const ev of events) {
+      switch (ev.k) {
+        case 'boom':
+          this.explode(ev.x, ev.y, ev.p, ev.w ?? 0, ev.m === 1);
+          break;
+        case 'whoosh':
+          this.puff(ev.x, ev.y, 8);
+          this.audio.whoosh(this.panAt(ev.x));
+          break;
+        case 'sputter':
+          this.audio.sputter();
+          break;
+        case 'blip':
+          this.audio.blip(ev.f);
+          break;
+        case 'lock':
+          this.audio.lock();
+          break;
+        case 'wave':
+          this.audio.waveAlarm();
+          break;
+        case 'ciws':
+          this.audio.ciws();
+          break;
+        case 'steam':
+          this.audio.steam();
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  applyNetCursor(x: number, y: number, inside: boolean) {
+    if (this.netRole !== 'host') return;
+    this.netGuestCursor = {
+      x: clamp(x, 0, NET_FIELD_W),
+      y: clamp(y, 0, NET_FIELD_H),
+      inside,
+      known: true,
+    };
+  }
+
+  applyNetCommand(cmd: NetClientCommand) {
+    // Пауза хоста замораживает и команды гостя: иначе он строил бы за кадром.
+    if (this.netRole !== 'host' || this.paused) return;
+    switch (cmd.action) {
+      case 'down': {
+        const x = cmd.x ?? this.netGuestCursor.x;
+        const y = cmd.y ?? this.netGuestCursor.y;
+        this.applyNetCursor(x, y, true);
+        this.pointerDownWorld(x, y, cmd.button === 2 ? 2 : 0, 'p2', cmd.tool, cmd.vertical);
+        break;
+      }
+      case 'launch':
+        this.launchFor('p2');
+        break;
+      case 'salvo':
+        this.fireSalvo(this.cursorFor('p2'), 'p2');
+        break;
+      case 'lock':
+        this.lockTarget(cmd.id ?? null);
+        break;
+      case 'reload':
+        this.reloadAllHardpoints();
+        break;
+      default:
+        break;
+    }
+  }
+
+  applyNetSettings(net: NetSettings): Settings {
+    const merged = mergeHostSettings(net, this.settings);
+    this.setSettings(merged);
+    return merged;
+  }
+
+  private hitsP1Now() {
+    return this.settings.mode === 'chase' ? this.hitsChase : this.hitsBuild;
+  }
+
+  private hitsP2Now() {
+    return this.settings.mode === 'chase' ? this.hitsP2Chase : this.hitsP2Build;
+  }
+
+  private ownerOf(r: Rocket): PlayerId {
+    return r.owner === 'p2' ? 'p2' : 'p1';
+  }
+
+  private panAt(x: number) {
+    if (this.netRole === 'solo') return 0;
+    return clamp((x / Math.max(1, this.width)) * 2 - 1, -1, 1);
+  }
+
+  private cursorFor(player: PlayerId) {
+    if (player === 'p2' && this.netRole === 'host' && this.netGuestCursor.known) {
+      return this.netGuestCursor;
+    }
+    return this.cursor;
+  }
+
+  private emitFx(ev: NetFx) {
+    if (this.netRole !== 'host') return;
+    this.netSinks?.onFx?.([ev]);
+  }
+
+
+  /* Камера фиксирована: в сети мир письмом вписан в 16:9 поле. */
   private screenToWorld(x: number, y: number) {
-    return { x, y };
+    const view = this.netField;
+    if (!view || !(view.scale > 0)) return { x, y };
+    return { x: (x - view.x) / view.scale, y: (y - view.y) / view.scale };
   }
 
   pointerMove(x: number, y: number) {
     const p = this.screenToWorld(x, y);
-    this.cursor.x = p.x;
-    this.cursor.y = p.y;
+    this.cursor.x = clamp(p.x, 0, this.width);
+    this.cursor.y = clamp(p.y, 0, this.height);
     this.cursor.inside = true;
     this.cursor.known = true;
+    if (this.netRole === 'guest') {
+      this.netSinks?.onCursor?.(this.cursor.x, this.cursor.y, true);
+    }
   }
 
   pointerLeave() {
     this.cursor.inside = false;
     this.firing = false;
+    if (this.netRole === 'guest') {
+      this.netSinks?.onCursor?.(this.cursor.x, this.cursor.y, false);
+    }
   }
 
   pointerUp() { this.firing = false; }
@@ -395,7 +779,30 @@ export class RocketEngine {
   pointerDown(screenX: number, screenY: number, button: number) {
     const { x, y } = this.screenToWorld(screenX, screenY);
     this.pointerMove(screenX, screenY);
+    if (this.netRole === 'guest') {
+      // Гость ничего не считает сам: хост получает клик в мировых координатах.
+      this.netSinks?.onCommand?.({
+        action: 'down',
+        x: clamp(x, 0, this.width),
+        y: clamp(y, 0, this.height),
+        button: button === 2 ? 2 : 0,
+        tool: this.settings.tool,
+        vertical: this.settings.wallVertical,
+      });
+      return;
+    }
+    this.pointerDownWorld(x, y, button);
+  }
 
+  /* Общая логика клика: и для локальной мыши хоста, и для команды гостя. */
+  private pointerDownWorld(
+    x: number,
+    y: number,
+    button: number,
+    player: PlayerId = 'p1',
+    tool?: PlaceTool,
+    vertical?: boolean,
+  ) {
     const s = this.settings;
 
     if (s.mode === 'range') {
@@ -423,7 +830,7 @@ export class RocketEngine {
     }
 
     if (s.mode === 'chase') {
-      if (button !== 2) this.launch();
+      if (button !== 2) this.launchFor(player);
       return;
     }
 
@@ -436,44 +843,61 @@ export class RocketEngine {
     // Клик по существующему объекту захватывает его как цель для истребителя.
     // Клик по пустому месту продолжает работать инструментом постройки, а ластик
     // по объекту удаляет его, не мешая строительным инструментам.
-    if (s.fighterEnabled && this.fighter && s.tool !== 'erase') {
+    if (s.fighterEnabled && this.fighter && (tool ?? s.tool) !== 'erase') {
       const obj = this.objectAt(x, y);
       if (obj) {
         this.lockTarget(obj.id);
         this.audio.blip(760);
+        this.emitFx({ k: 'lock' });
         this.onToast({ text: obj.kind === 'wall' ? 'Стена захвачена' : 'Цель захвачена' });
         return;
       }
     }
 
-    this.placeAt(x, y);
+    this.placeAt(x, y, player, tool, vertical);
   }
 
   launch() {
-    if (this.settings.mode === 'defense') {
+    if (this.netRole === 'guest') {
+      this.netSinks?.onCommand?.({ action: 'launch' });
+      return;
+    }
+    this.launchFor('p1');
+  }
+
+  /* Пуск для конкретного игрока: p1 — хост, p2 — гость по команде. */
+  launchFor(player: PlayerId) {
+    const s = this.settings;
+    if (this.netRole === 'guest') return;
+    if (s.mode === 'defense') {
       this.fireDefenseCassette();
       return;
     }
-    if (this.settings.mode === 'range') {
+    if (s.mode === 'range') {
       this.launchRangeSalvo();
       return;
     }
-    if (this.settings.mode === 'build' && this.settings.fighterEnabled) {
+    if (s.mode === 'build' && s.fighterEnabled) {
       // В режиме постройки с истребителем обычный авто-пуск отключён —
       // ракеты выпускает только самолёт.
-      this.fireSalvo();
+      this.fireSalvo(this.cursorFor(player), player);
       return;
     }
     if (this.rockets.length >= MAX_ROCKETS_HARD) return;
-    if (this.settings.mode === 'build' && this.objects.length === 0) {
+    if (s.mode === 'build' && this.objects.length === 0) {
       this.onToast({ text: 'Сначала поставьте цель — кликните по сцене' });
       return;
     }
-    this.spawnRocket();
+    this.spawnRocket(player);
     this.spawnTimer = this.delay();
   }
 
   scatter() {
+    // Сцену в сети меняет только хост: у гостя любой keyframe её перезапишет.
+    if (this.netRole === 'guest') {
+      this.onToast({ text: 'Расстановку в сети делает хост' });
+      return;
+    }
     const w = this.width;
     const h = this.height;
     for (let i = 0; i < 5; i++) {
@@ -486,12 +910,18 @@ export class RocketEngine {
 
   clearObjects() {
     if (this.settings.mode !== 'build') return;
+    // Сцену в сети меняет только хост: гость дождётся keyframe.
+    if (this.netRole === 'guest') {
+      this.onToast({ text: 'Сцену в сети меняет хост' });
+      return;
+    }
     if (this.objects.length === 0) {
       this.onToast({ text: 'Сцена уже пуста' });
       return;
     }
     this.cleared = this.objects.slice();
     this.objects = [];
+    this.sceneSeq++;
     this.onToast({
       text: `Удалено объектов: ${this.cleared.length}`,
       actionLabel: 'Вернуть',
@@ -667,10 +1097,12 @@ export class RocketEngine {
   }
 
   undoClear() {
+    if (this.netRole === 'guest') return;
     if (!this.cleared || this.cleared.length === 0) return;
     const existing = new Set(this.objects.map((o) => o.id));
     for (const o of this.cleared) if (!existing.has(o.id)) this.objects.push(o);
     this.cleared = null;
+    this.sceneSeq++;
     this.audio.blip(520);
     this.onToast({ text: 'Объекты возвращены на сцену' });
   }
@@ -717,19 +1149,24 @@ export class RocketEngine {
 
   /* ---------- API истребителя ---------- */
 
-  fireSalvo() {
+  fireSalvo(aim?: { x: number; y: number }, player: PlayerId = 'p1') {
+    if (this.netRole === 'guest') {
+      this.netSinks?.onCommand?.({ action: 'salvo' });
+      return;
+    }
     const f = this.fighter;
     if (!f) return;
     const s = this.settings;
+    const point = aim ?? this.cursorFor(player);
 
     let tx: number, ty: number;
     if (f.lockedId !== null) {
       const o = this.objects.find((it) => it.id === f.lockedId);
       if (o) { tx = o.x; ty = o.y; }
-      else { f.lockedId = null; tx = this.cursor.x; ty = this.cursor.y; }
+      else { f.lockedId = null; tx = point.x; ty = point.y; }
     } else {
-      tx = this.cursor.x;
-      ty = this.cursor.y;
+      tx = point.x;
+      ty = point.y;
     }
 
     const ready = f.hardpoints
@@ -775,13 +1212,14 @@ export class RocketEngine {
     chosen.forEach((h, i) => {
       h.loaded = false;
       h.reloading = reloadTime;
-      this.salvoQueue.push({ h, tx, ty, targetId, t: i * salvoDelay });
+      this.salvoQueue.push({ h, tx, ty, targetId, t: i * salvoDelay, player });
     });
 
     // жёсткий предохранитель очереди
     if (this.salvoQueue.length > 24) this.salvoQueue.splice(0, this.salvoQueue.length - 24);
 
     this.audio.blip(520);
+    this.emitFx({ k: 'blip', f: 520 });
   }
 
   private toastDryFire(text: string) {
@@ -791,16 +1229,25 @@ export class RocketEngine {
   }
 
   lockTarget(id: number | null) {
+    if (this.netRole === 'guest') {
+      this.netSinks?.onCommand?.({ action: 'lock', id });
+      return;
+    }
     if (this.fighter) this.fighter.lockedId = id;
   }
 
   reloadAllHardpoints() {
+    if (this.netRole === 'guest') {
+      this.netSinks?.onCommand?.({ action: 'reload' });
+      return;
+    }
     if (!this.fighter) return;
     for (const h of this.fighter.hardpoints) {
       h.loaded = true;
       h.reloading = 0;
     }
     this.audio.blip(660);
+    this.emitFx({ k: 'blip', f: 660 });
     this.onToast({ text: 'Все пилоны перезаряжены' });
   }
 
@@ -3181,12 +3628,23 @@ export class RocketEngine {
 
   private resize() {
     const rect = this.container.getBoundingClientRect();
-    this.width = Math.max(1, rect.width || window.innerWidth);
-    this.height = Math.max(1, rect.height || window.innerHeight);
+    const cssW = Math.max(1, rect.width || window.innerWidth);
+    const cssH = Math.max(1, rect.height || window.innerHeight);
     this.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    this.canvas.width = Math.round(this.width * this.dpr);
-    this.canvas.height = Math.round(this.height * this.dpr);
+    this.canvas.width = Math.round(cssW * this.dpr);
+    this.canvas.height = Math.round(cssH * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+    // В сети оба игрока живут в общем 16:9 поле, а экран лишь вписывает его.
+    if (this.netRole === 'solo') {
+      this.netField = null;
+      this.width = cssW;
+      this.height = cssH;
+    } else {
+      this.netField = fitField(cssW, cssH);
+      this.width = NET_FIELD_W;
+      this.height = NET_FIELD_H;
+    }
 
     if (!this.cursor.known) {
       this.cursor.x = this.width * 0.55;
@@ -3217,7 +3675,14 @@ export class RocketEngine {
     this.addObject('wall', this.width * 0.47, this.height * 0.45, false);
   }
 
-  private addObject(kind: ObjKind, x: number, y: number, vertical = false) {
+  private addObject(kind: ObjKind, x: number, y: number, vertical = false, owner: PlayerId = 'p1') {
+    if (this.netRole !== 'solo' && this.objects.length >= NET_MAX_OBJECTS) {
+      if (this.time - this.netObjectLimitToastAt > 2) {
+        this.netObjectLimitToastAt = this.time;
+        this.onToast({ text: `Лимит объектов в сети: ${NET_MAX_OBJECTS}` });
+      }
+      return;
+    }
     const w = kind === 'target' ? 46 : vertical ? 28 : 118;
     const h = kind === 'target' ? 46 : vertical ? 118 : 28;
     this.objects.push({
@@ -3230,7 +3695,9 @@ export class RocketEngine {
       maxHp: kind === 'target' ? TARGET_HP : WALL_HP,
       flash: 0,
       born: this.time,
+      owner,
     });
+    this.sceneSeq++;
   }
 
   private objectAt(x: number, y: number) {
@@ -3241,17 +3708,21 @@ export class RocketEngine {
     return null;
   }
 
-  private placeAt(x: number, y: number) {
+  private placeAt(x: number, y: number, player: PlayerId = 'p1', tool?: PlaceTool, vertical?: boolean) {
     const s = this.settings;
-    if (s.tool === 'erase') { this.removeAt(x, y); return; }
-    this.addObject(s.tool, x, y, s.wallVertical);
-    this.audio.blip(s.tool === 'wall' ? 320 : 620);
+    const kind = tool ?? s.tool;
+    const wallVertical = vertical ?? s.wallVertical;
+    if (kind === 'erase') { this.removeAt(x, y); return; }
+    this.addObject(kind, x, y, wallVertical, player);
+    this.audio.blip(kind === 'wall' ? 320 : 620);
+    this.emitFx({ k: 'blip', f: kind === 'wall' ? 320 : 620 });
   }
 
   private removeAt(x: number, y: number) {
     const o = this.objectAt(x, y);
     if (!o) return;
     this.objects = this.objects.filter((it) => it.id !== o.id);
+    this.sceneSeq++;
     const t = THEMES[this.settings.theme];
     for (let i = 0; i < 14; i++) {
       const a = Math.random() * Math.PI * 2;
@@ -3263,6 +3734,7 @@ export class RocketEngine {
       });
     }
     this.audio.blip(220);
+    this.emitFx({ k: 'blip', f: 220 });
   }
 
   /**
@@ -3354,8 +3826,9 @@ export class RocketEngine {
     }
   }
 
-  private spawnRocket() {
+  private spawnRocket(owner: PlayerId = 'p1', aim?: { x: number; y: number }) {
     const s = this.settings;
+    const point = aim ?? this.cursorFor(owner);
     const wrecks = this.rockets.filter((r) => !r.powered && !isIgniting(r));
     if (wrecks.length >= MAX_WRECKS) {
       let oldest = wrecks[0];
@@ -3375,14 +3848,14 @@ export class RocketEngine {
       else if (side === 2) { x = rand(m, w - m); y = h - m; }
       else { x = m; y = rand(m, h - m); }
       const ok = s.mode === 'chase'
-        ? Math.hypot(x - this.cursor.x, y - this.cursor.y) > 200
+        ? Math.hypot(x - point.x, y - point.y) > 200
         : !this.objectAt(x, y);
       if (ok) break;
     }
 
     const target = s.mode === 'build' ? this.pickTarget(x, y) : null;
-    const aimX = s.mode === 'chase' ? this.cursor.x : target ? target.x : w / 2;
-    const aimY = s.mode === 'chase' ? this.cursor.y : target ? target.y : h / 2;
+    const aimX = s.mode === 'chase' ? point.x : target ? target.x : w / 2;
+    const aimY = s.mode === 'chase' ? point.y : target ? target.y : h / 2;
     const tank = s.mode === 'chase' && s.fuelOn ? s.fuel : Infinity;
 
     this.rockets.push({
@@ -3396,10 +3869,12 @@ export class RocketEngine {
       orphan: s.mode === 'build' && !target,
       fuel: tank, maxFuel: tank,
       powered: true, drift: 0, spin: 0,
+      owner,
     });
 
     this.puff(x, y, 10);
-    this.audio.whoosh();
+    this.audio.whoosh(this.panAt(x));
+    this.emitFx({ k: 'whoosh', x, y });
   }
 
   private cutEngine(r: Rocket) {
@@ -3415,6 +3890,7 @@ export class RocketEngine {
     const nozzle = NOZZLE_LEN * this.settings.scale;
     this.puff(r.x - Math.cos(r.angle) * nozzle, r.y - Math.sin(r.angle) * nozzle, 8);
     this.audio.sputter();
+    this.emitFx({ k: 'sputter', x: r.x, y: r.y });
   }
 
   private explode(x: number, y: number, power: number, wood: number, metal = false) {
@@ -3423,7 +3899,8 @@ export class RocketEngine {
     if (this.booms.length > 64) this.booms.shift();
     this.booms.push({ x, y, t: 0, power });
     this.shake = Math.max(this.shake, 24 * power);
-    this.audio.boom(power);
+    this.audio.boom(power, this.panAt(x));
+    this.emitFx({ k: 'boom', x, y, p: power, w: wood, m: metal ? 1 : 0 });
 
     for (let i = 0; i < Math.round(80 * power); i++) {
       const a = Math.random() * Math.PI * 2;
@@ -3472,14 +3949,17 @@ export class RocketEngine {
     }
   }
 
-  private damage(o: SceneObject, x: number, y: number) {
+  private damage(o: SceneObject, x: number, y: number, player: PlayerId = 'p1') {
     const s = this.settings;
     o.hp -= 1;
     o.flash = 1;
-    this.hitsBuild += 1;
+    // Попадание засчитывается владельцу ракеты: у каждого игрока свой счётчик.
+    if (player === 'p2') this.hitsP2Build += 1;
+    else this.hitsBuild += 1;
     if (o.hp <= 0) {
       this.explode(x, y, s.power, o.kind === 'wall' ? 46 : 30);
       this.objects = this.objects.filter((it) => it.id !== o.id);
+      this.sceneSeq++;
     } else {
       this.explode(x, y, s.power * 0.6, 12);
     }
@@ -3582,6 +4062,7 @@ export class RocketEngine {
     targetX: number,
     targetY: number,
     targetId: number | null,
+    owner: PlayerId = 'p1',
   ) {
     const f = this.fighter;
     if (!f) return;
@@ -3623,10 +4104,12 @@ export class RocketEngine {
       ignitionTimer: Number.isFinite(s.ignitionDelay) ? Math.max(0, s.ignitionDelay) : 0.35,
       ejectVx, ejectVy,
       hardpointId: h.id,
+      owner,
     });
 
     this.puff(wx, wy, 4);
     this.audio.blip(880);
+    this.emitFx({ k: 'blip', f: 880 });
   }
 
   /* ---------- симуляция ---------- */
@@ -3645,7 +4128,176 @@ export class RocketEngine {
       : clamp(TRAIL_SOFT_LIMIT / airborne, 0.2, 1);
   }
 
+  /* Гость не считает физику: он двигает ракеты к целям из снапшотов. */
+  private updateGuest(dt: number) {
+    const s = this.settings;
+    this.time += dt;
+    this.shake = Math.max(0, this.shake - dt * 90);
+    for (const o of this.objects) o.flash = Math.max(0, o.flash - dt * 3);
+
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const p = this.particles[i];
+      p.life += dt;
+      if (p.life >= p.maxLife) { this.particles.splice(i, 1); continue; }
+      if (p.type === 'flame' || p.type === 'smoke') {
+        const turb = p.aligned
+          ? s.turbulence * (p.type === 'smoke' ? 0.16 : 0.05)
+          : s.turbulence * 2.4;
+        p.vx += Math.sin(this.time * 11 + p.seed) * turb * dt;
+        p.vy += Math.cos(this.time * 9 + p.seed) * turb * dt;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.type === 'spark' || p.type === 'debris') {
+        p.vy += 450 * dt;
+        p.vx *= 0.96; p.vy *= 0.96;
+      } else if (p.type === 'smoke') {
+        p.size += (p.aligned ? 9 : 28) * dt;
+        p.vx *= 0.94; p.vy *= 0.94;
+      }
+    }
+    if (this.particles.length > MAX_PARTICLES) {
+      this.particles.splice(0, this.particles.length - MAX_PARTICLES);
+    }
+
+    for (let i = this.booms.length - 1; i >= 0; i--) {
+      this.booms[i].t += dt;
+      if (this.booms[i].t > 0.6) this.booms.splice(i, 1);
+    }
+    for (const d of this.dust) {
+      d.y -= d.s * dt * 0.4;
+      d.x += Math.sin(this.time * 0.6 + d.ph) * dt * 8;
+      if (d.y < -4) { d.y = this.height + 4; d.x = Math.random() * this.width; }
+    }
+
+    const lerp = Math.min(1, dt * 14);
+    for (const r of this.rockets) {
+      r.life += dt;
+      r.px = r.x;
+      r.py = r.y;
+      const nt = r.netTarget;
+      if (nt) {
+        r.x += (nt.x - r.x) * lerp;
+        r.y += (nt.y - r.y) * lerp;
+        const da = normAngle(nt.angle - r.angle);
+        r.angle = normAngle(r.angle + da * lerp);
+      }
+      if (r.powered && r.ignitionTimer === undefined) {
+        r.trailAcc += dt;
+        if (r.trailAcc > 0.016) {
+          r.trailAcc = 0;
+          const nozzle = NOZZLE_LEN * s.scale;
+          this.puff(
+            r.x - Math.cos(r.angle) * nozzle,
+            r.y - Math.sin(r.angle) * nozzle,
+            1,
+          );
+        }
+      }
+    }
+
+    const f = this.fighter;
+    const ft = this.fighterNetTarget;
+    if (f && ft) {
+      const prevX = f.x;
+      const prevY = f.y;
+      f.x += (ft.x - f.x) * lerp;
+      f.y += (ft.y - f.y) * lerp;
+      const da = normAngle(ft.angle - f.angle);
+      f.angle = normAngle(f.angle + da * lerp);
+      f.bank += (ft.bank - f.bank) * lerp;
+      f.speed = Math.hypot(f.x - prevX, f.y - prevY) / Math.max(0.001, dt);
+    }
+
+    let active = 0;
+    for (const r of this.rockets) if (r.powered) active++;
+    this.audio.setEngine(
+      active > 0 ? 0.02 + 0.035 * Math.min(1, active / 3) : 0,
+      240 + s.speed * 0.9,
+    );
+
+    this.hudTimer += dt;
+    if (this.hudTimer >= 0.15) {
+      this.hudTimer = 0;
+      let speed = 0;
+      let flying = 0;
+      let poweredCount = 0;
+      let wrecks = 0;
+      let fuel = -1;
+      let fuelPct = 1;
+      let nearest = Infinity;
+      for (const r of this.rockets) {
+        if (r.powered) {
+          flying++;
+          poweredCount++;
+          speed += r.speed;
+          const d = Math.hypot(r.x - this.cursor.x, r.y - this.cursor.y);
+          if (d < nearest) {
+            nearest = d;
+            fuel = Number.isFinite(r.fuel) ? Math.max(0, r.fuel) : -1;
+            fuelPct = Number.isFinite(r.maxFuel) && r.maxFuel > 0
+              ? clamp(r.fuel / r.maxFuel, 0, 1)
+              : 1;
+          }
+        } else if (isIgniting(r)) {
+          flying++;
+        } else { wrecks++; }
+      }
+      this.onHud({
+        targets: this.objects.length,
+        flying,
+        wrecks,
+        hits: this.netHits[1],
+        hitsP1: this.netHits[0],
+        hitsP2: this.netHits[1],
+        collisions: this.collisions,
+        fps: Math.round(this.fps),
+        speed: poweredCount ? Math.round(speed / poweredCount) : 0,
+        fuel, fuelPct,
+        fighterLoaded: this.fighter
+          ? this.fighter.hardpoints.filter((h) => h.loaded).length : 0,
+        fighterTotal: this.fighter ? this.fighter.hardpoints.length : 0,
+        score: 0,
+        accuracy: 0,
+        shells: 0,
+        missiles: 0,
+        reloadPct: 1,
+        defenseHp: 0,
+        defenseHpMax: 1,
+        defenseWave: 0,
+        defenseKills: 0,
+        defenseEnemies: 0,
+        defenseCd1: 0,
+        defenseCd2: 0,
+        defenseOverheated: false,
+        defenseHeatA: 0,
+        defenseHeatB: 0,
+        defenseOverheatedA: false,
+        defenseOverheatedB: false,
+        cassetteAmmo: 0,
+        cassetteMax: 0,
+        defenseModules: [],
+        defenseModulesOffline: [],
+        defenseModuleLabels: [],
+        defenseOver: false,
+        defenseVictory: false,
+        defenseRoute: 0,
+        defenseLocked: false,
+        defenseSalvoQueue: 0,
+        defenseEscorts: [],
+        defenseEscortsMax: [],
+        defenseEscortLabels: [],
+        defenseEscortsAlive: [],
+        defenseEngineStall: 0,
+      });
+    }
+  }
+
   private update(dt: number) {
+    if (this.netRole === 'guest') {
+      this.updateGuest(dt);
+      return;
+    }
     const s = this.settings;
     this.time += dt;
     this.updateTrailDensity();
@@ -3718,14 +4370,14 @@ export class RocketEngine {
       const q = this.salvoQueue[i];
       q.t -= dt;
       if (q.t <= 0) {
-        this.spawnRocketFromHardpoint(q.h, q.tx, q.ty, q.targetId);
+        this.spawnRocketFromHardpoint(q.h, q.tx, q.ty, q.targetId, q.player);
         this.salvoQueue.splice(i, 1);
       }
     }
 
     if (s.auto && canSpawn && active < s.maxRockets && this.rockets.length < MAX_ROCKETS_HARD) {
       this.spawnTimer -= dt;
-      if (this.spawnTimer <= 0) { this.spawnRocket(); this.spawnTimer = this.delay(); }
+      if (this.spawnTimer <= 0) { this.spawnRocket('p1'); this.spawnTimer = this.delay(); }
     } else if (this.spawnTimer < 0) { this.spawnTimer = 0; }
 
     const noseLen = NOSE_LEN * s.scale;
@@ -3786,7 +4438,8 @@ export class RocketEngine {
         let trackedTarget: SceneObject | undefined;
 
         if (s.mode === 'chase') {
-          aimX = this.cursor.x; aimY = this.cursor.y;
+          const p = this.cursorFor(this.ownerOf(r));
+          aimX = p.x; aimY = p.y;
         } else if (fighterRocket) {
           trackedTarget = r.targetId !== null
             ? this.objects.find((it) => it.id === r.targetId && it.hp > 0)
@@ -3853,12 +4506,16 @@ export class RocketEngine {
         const noseY = r.y + Math.sin(r.angle) * noseLen;
 
         if (s.mode === 'chase') {
+          const who = this.ownerOf(r);
+          const p = this.cursorFor(who);
           const catchR = 18 * s.scale + 10;
           const caught =
-            Math.hypot(noseX - this.cursor.x, noseY - this.cursor.y) <= catchR || dist <= 10;
+            Math.hypot(noseX - p.x, noseY - p.y) <= catchR ||
+            Math.hypot(r.x - p.x, r.y - p.y) <= 10;
           if (caught) {
-            this.explode(this.cursor.x, this.cursor.y, s.power, 0);
-            this.hitsChase += 1;
+            this.explode(p.x, p.y, s.power, 0);
+            if (who === 'p2') this.hitsP2Chase += 1;
+            else this.hitsChase += 1;
             this.rockets.splice(i, 1);
             this.spawnTimer = Math.max(this.spawnTimer, this.delay());
             continue;
@@ -3869,7 +4526,11 @@ export class RocketEngine {
             const rect = { x: o.x - o.w / 2 - 2, y: o.y - o.h / 2 - 2, w: o.w + 4, h: o.h + 4 };
             if (segRect(prevNoseX, prevNoseY, noseX, noseY, rect)) { hit = o; break; }
           }
-          if (hit) { this.damage(hit, noseX, noseY); this.rockets.splice(i, 1); continue; }
+          if (hit) {
+            this.damage(hit, noseX, noseY, this.ownerOf(r));
+            this.rockets.splice(i, 1);
+            continue;
+          }
         }
 
         if (r.life > 16) {
@@ -3958,6 +4619,8 @@ export class RocketEngine {
         flying,
         wrecks,
         hits: s.mode === 'chase' ? this.hitsChase : s.mode === 'range' ? this.rangeHits : this.hitsBuild,
+        hitsP1: this.hitsP1Now(),
+        hitsP2: this.hitsP2Now(),
         collisions: this.collisions,
         fps: Math.round(this.fps),
         speed: poweredCount ? Math.round(speed / poweredCount) : 0,
@@ -5495,10 +6158,18 @@ export class RocketEngine {
 
     if (this.bgTheme !== s.theme) this.buildBackground();
 
+    const view = this.netField;
+    const cssW = view ? view.cssW : w;
+    const cssH = view ? view.cssH : h;
+
     ctx.fillStyle = t.bgBottom;
-    ctx.fillRect(0, 0, w, h);
+    ctx.fillRect(0, 0, cssW, cssH);
     ctx.save();
     try {
+      if (view) {
+        ctx.translate(view.x, view.y);
+        ctx.scale(view.scale, view.scale);
+      }
       if (this.shake > 0) {
         ctx.translate(rand(-0.5, 0.5) * this.shake, rand(-0.5, 0.5) * this.shake);
       }
@@ -5551,9 +6222,55 @@ export class RocketEngine {
         for (const r of this.rockets) this.drawRocket(r, s, t);
       }
       this.drawBooms(t);
+      this.drawNetCursors();
     } finally {
       // Всегда возвращаем canvas-state, даже если какой-то draw* бросил исключение.
       ctx.restore();
+    }
+  }
+
+  /* Маркер соперника: на экране хоста — гость, на экране гостя — хост. */
+  private drawNetCursors() {
+    if (this.netRole === 'solo') return;
+    const remote =
+      this.netRole === 'host'
+        ? this.netGuestCursor
+        : this.netHostCursor;
+    const own = this.cursor;
+    const remoteColor = this.netRole === 'host' ? '#ffb347' : '#63e0ff';
+    const ownColor = this.netRole === 'host' ? '#63e0ff' : '#ffb347';
+    const ctx = this.ctx;
+
+    const drawMarker = (
+      x: number, y: number, color: string, label: string, dashed: boolean,
+    ) => {
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 1.6;
+      ctx.globalAlpha = 0.85;
+      if (dashed) ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.arc(0, 0, 13, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(-5, 0); ctx.lineTo(5, 0);
+      ctx.moveTo(0, -5); ctx.lineTo(0, 5);
+      ctx.stroke();
+      ctx.globalAlpha = 0.75;
+      ctx.font = 'bold 11px ui-sans-serif, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(label, 0, -19);
+      ctx.restore();
+    };
+
+    if (remote.known && remote.inside) {
+      drawMarker(remote.x, remote.y, remoteColor, this.netRole === 'host' ? 'P2' : 'P1', false);
+    }
+    if (own.known && own.inside) {
+      drawMarker(own.x, own.y, ownColor, this.netRole === 'host' ? 'P1' : 'P2', true);
     }
   }
 

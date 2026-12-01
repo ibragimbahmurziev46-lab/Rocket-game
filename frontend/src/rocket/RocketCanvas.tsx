@@ -4,8 +4,49 @@ import {
   type Mode, type PlaceTool, type RangePath, type Settings, type ThemeKey,
 } from './config';
 import { RocketEngine, type HudState, type ToastRequest } from './engine';
+import { NetSession } from './net/NetSession';
+import {
+  NET_IDLE_STATUS, isRoomCode, normalizeRoomCode, sanitizeName,
+  type NetStatus,
+} from './net/protocol';
 import { CASSETTE_SALVO_ROCKETS } from '../modules_engine/defenseTuning';
 import './RocketCanvas.css';
+
+const NET_NAME_KEY = 'rocket-lab.net.name';
+const NET_NAME_DEFAULT = 'Пилот';
+
+/* Позывной переживает перезагрузку страницы: удобно для повторных заходов. */
+function readNetName(): string {
+  try {
+    const raw = localStorage.getItem(NET_NAME_KEY);
+    if (raw) return sanitizeName(raw);
+  } catch { /* localStorage может быть недоступен */ }
+  return NET_NAME_DEFAULT;
+}
+
+function saveNetName(name: string) {
+  try { localStorage.setItem(NET_NAME_KEY, name); } catch { /* noop */ }
+}
+
+function netPhaseText(net: NetStatus): string {
+  switch (net.phase) {
+    case 'opening':
+      return 'Открываем соединение…';
+    case 'waiting':
+      return 'Ждём второго игрока';
+    case 'connecting':
+      return 'Подключаемся к хосту…';
+    case 'connected':
+      return net.role === 'host'
+        ? `В комнате: ${net.guestName ?? 'гость'}`
+        : `Хост: ${net.hostName ?? 'игрок'}`;
+    case 'error':
+      return net.error ?? 'Ошибка сети';
+    default:
+      return net.error ?? 'Не в сети';
+  }
+}
+
 
 type SegmentOption<T extends string> = {
   value: T;
@@ -134,10 +175,12 @@ export const RocketCanvas: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<RocketEngine | null>(null);
+  const netRef = useRef<NetSession | null>(null);
 
   const [settings, setSettings] = useState<Settings>(DEFAULTS);
   const [hud, setHud] = useState<HudState>({
     targets: 0, flying: 0, wrecks: 0, hits: 0, collisions: 0, fps: 60, speed: 0, fuel: -1, fuelPct: 1,
+    hitsP1: 0, hitsP2: 0,
     fighterLoaded: 0, fighterTotal: 0,
     score: 0, accuracy: 0, shells: 0, missiles: 0, reloadPct: 1,
     defenseHp: 0, defenseHpMax: 1, defenseWave: 0, defenseKills: 0, defenseEnemies: 0,
@@ -154,6 +197,11 @@ export const RocketCanvas: React.FC = () => {
   const [failed, setFailed] = useState(false);
   const [paused, setPaused] = useState(false);
   const [hudVisible, setHudVisible] = useState(true);
+  const [net, setNet] = useState<NetStatus>({ ...NET_IDLE_STATUS });
+  const [playerName, setPlayerName] = useState(readNetName);
+  const [joinCode, setJoinCode] = useState('');
+  const [netCopied, setNetCopied] = useState(false);
+  const copyTimer = useRef<number | null>(null);
 
   const settingsRef = useRef(settings);
 
@@ -169,7 +217,20 @@ export const RocketCanvas: React.FC = () => {
     const engine = new RocketEngine(canvas, container, setHud, (t) => setToast(t));
     engine.setSettings(settingsRef.current);
     engineRef.current = engine;
-    return () => { engine.destroy(); engineRef.current = null; };
+    const session = new NetSession({
+      engine,
+      getSettings: () => settingsRef.current,
+      onStatus: (status) => setNet(status),
+      onToast: (text) => setToast({ text }),
+      onApplySettings: (next) => setSettings(next),
+    });
+    netRef.current = session;
+    return () => {
+      session.destroy();
+      netRef.current = null;
+      engine.destroy();
+      engineRef.current = null;
+    };
   }, []);
 
   useEffect(() => { engineRef.current?.setSettings(settings); }, [settings]);
@@ -185,6 +246,10 @@ export const RocketCanvas: React.FC = () => {
   }, []);
 
   const togglePause = useCallback(() => {
+    if (netRef.current?.current.role === 'guest') {
+      setToast({ text: 'Паузой управляет хост' });
+      return;
+    }
     setPaused((wasPaused) => {
       const next = !wasPaused;
       engineRef.current?.setPaused(next);
@@ -194,11 +259,24 @@ export const RocketCanvas: React.FC = () => {
 
   const switchMode = useCallback((mode: Mode) => {
     if (settingsRef.current.mode === mode) return;
+    const role = netRef.current?.current.role ?? 'solo';
+    if (role === 'guest') {
+      setToast({ text: 'Режим выбирает хост' });
+      return;
+    }
+    if (role === 'host' && mode !== 'chase' && mode !== 'build') {
+      setToast({ text: 'В сетевой игре доступны только Погоня и Полигон' });
+      return;
+    }
     setSettings((s) => ({ ...s, mode }));
     setToast({ text: `Режим: ${MODE_LABEL[mode]}` });
   }, []);
 
   const selectTool = useCallback((tool: PlaceTool) => {
+    if (netRef.current?.current.role === 'guest') {
+      setSettings((s) => ({ ...s, tool }));
+      return;
+    }
     setSettings((s) => ({ ...s, tool, mode: 'build' }));
   }, []);
 
@@ -276,6 +354,10 @@ export const RocketCanvas: React.FC = () => {
 
   const onDown = (e: React.PointerEvent) => {
     if (paused) return;
+    if (netRef.current?.current.role === 'guest' && netRef.current.current.hostPaused) {
+      setToast({ text: 'Хост на паузе — ход за ним' });
+      return;
+    }
     const p = local(e);
     if (!p) return;
     engineRef.current?.unlockAudio();
@@ -326,9 +408,70 @@ export const RocketCanvas: React.FC = () => {
     if (!next) engineRef.current?.unlockAudio();
   };
 
+  const createRoom = useCallback(() => {
+    const name = sanitizeName(playerName);
+    setPlayerName(name);
+    saveNetName(name);
+    const mode = settingsRef.current.mode;
+    if (mode !== 'chase' && mode !== 'build') {
+      setSettings((s) => ({ ...s, mode: 'build' }));
+    }
+    engineRef.current?.setPaused(false);
+    setPaused(false);
+    netRef.current?.startHost(name);
+  }, [playerName]);
+
+  const joinRoom = useCallback(() => {
+    const code = normalizeRoomCode(joinCode);
+    if (!isRoomCode(code)) {
+      setToast({ text: 'Код комнаты: 4–10 латинских букв или цифр' });
+      return;
+    }
+    const name = sanitizeName(playerName);
+    setPlayerName(name);
+    saveNetName(name);
+    const mode = settingsRef.current.mode;
+    if (mode !== 'chase' && mode !== 'build') {
+      setSettings((s) => ({ ...s, mode: 'build' }));
+    }
+    engineRef.current?.setPaused(false);
+    setPaused(false);
+    setJoinCode(code);
+    netRef.current?.startGuest(name, code);
+  }, [joinCode, playerName]);
+
+  const leaveRoom = useCallback(() => {
+    netRef.current?.stop();
+  }, []);
+
+  const copyRoomCode = useCallback(() => {
+    const code = netRef.current?.current.code;
+    if (!code) return;
+    const done = () => {
+      setNetCopied(true);
+      if (copyTimer.current != null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setNetCopied(false), 1600);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(code).then(done).catch(() => {
+        setToast({ text: `Код комнаты: ${code}` });
+      });
+    } else {
+      setToast({ text: `Код комнаты: ${code}` });
+    }
+  }, []);
+
+  useEffect(() => () => {
+    if (copyTimer.current != null) window.clearTimeout(copyTimer.current);
+  }, []);
+
   const theme = THEMES[settings.theme];
   const isChase = settings.mode === 'chase';
   const isRange = settings.mode === 'range';
+  /* В сетевой игре доступны только «Погоня» и «Полигон». */
+  const modeOptions = net.role === 'solo'
+    ? MODE_OPTIONS
+    : MODE_OPTIONS.filter((o) => o.value === 'chase' || o.value === 'build');
   const isDefense = settings.mode === 'defense';
   const isFighter = settings.mode === 'build' && settings.fighterEnabled;
   const cssVars = {
@@ -444,6 +587,17 @@ export const RocketCanvas: React.FC = () => {
         </div>
 
         <div className="rc-top-right">
+          {net.role !== 'solo' && (
+            <span
+              className={`rc-chip rc-chip--net${net.phase === 'connected' ? ' rc-chip--net-on' : ''}`}
+              title={netPhaseText(net)}
+            >
+              {net.role === 'host' ? 'ХОСТ' : 'ГОСТЬ'}
+              {net.code ? ` ${net.code.toUpperCase()}` : ''}
+              {net.rttMs != null ? ` · ${net.rttMs} мс` : ''}
+            </span>
+          )}
+          {net.role === 'guest' && net.hostPaused && <span className="rc-chip rc-chip--pause">ХОСТ НА ПАУЗЕ</span>}
           <span className="rc-fps">{hud.fps} FPS</span>
           {paused && <span className="rc-chip rc-chip--pause">ПАУЗА</span>}
           <button
@@ -472,13 +626,105 @@ export const RocketCanvas: React.FC = () => {
 
       <aside className="rc-panel" onPointerMove={stop} onPointerDown={stop}>
         <PanelCard
+          title="Сеть · 2 игрока"
+          aside={
+            <span className={`rc-tag rc-net-tag ${net.role !== 'solo' ? 'on' : ''}`}>
+              {net.role === 'solo' ? 'P2P' : net.role === 'host' ? 'ХОСТ' : 'ГОСТЬ'}
+            </span>
+          }
+        >
+          {net.role === 'solo' ? (
+            <>
+              <label className="rc-ctl rc-ctl--text">
+                <span className="rc-ctl-head">
+                  <span>Позывной</span>
+                  <b className="rc-value">{playerName.length}/20</b>
+                </span>
+                <input
+                  className="rc-input"
+                  value={playerName}
+                  maxLength={20}
+                  placeholder="Пилот"
+                  onChange={(e) => setPlayerName(e.target.value)}
+                  onBlur={(e) => {
+                    const name = sanitizeName(e.target.value);
+                    setPlayerName(name);
+                    saveNetName(name);
+                  }}
+                />
+              </label>
+              <button className="rc-btn-primary rc-net-create" onClick={createRoom}>
+                🌐 Создать комнату
+              </button>
+              <div className="rc-net-join">
+                <input
+                  className="rc-input rc-input--code"
+                  value={joinCode}
+                  maxLength={10}
+                  placeholder="КОД КОМНАТЫ"
+                  aria-label="Код комнаты"
+                  onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') joinRoom();
+                  }}
+                />
+                <button className="rc-btn-ghost" onClick={joinRoom}>Войти</button>
+              </div>
+              {net.error && <div className="rc-net-error">{net.error}</div>}
+              <div className="rc-net-note">
+                Хост считает сцену, гость управляет своей ракетой и стройкой.
+                Доступны «Погоня» и «Полигон».
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="rc-net-code-row">
+                <div>
+                  <span className="rc-net-label">Код комнаты</span>
+                  <b className="rc-net-code">{net.code?.toUpperCase() ?? '—'}</b>
+                </div>
+                {net.role === 'host' && (
+                  <button
+                    className={`rc-net-copy ${netCopied ? 'on' : ''}`}
+                    onClick={copyRoomCode}
+                    title="Скопировать код"
+                  >
+                    {netCopied ? '✓' : '⧉'}
+                  </button>
+                )}
+              </div>
+              <div className={`rc-net-status rc-net-status--${net.phase}`}>
+                <span className="rc-net-dot" />
+                <span>{netPhaseText(net)}</span>
+              </div>
+              <div className="rc-substat">
+                <span>
+                  {net.role === 'host'
+                    ? <>Вы: <b>{net.hostName ?? playerName}</b></>
+                    : <>Вы: <b>{net.guestName ?? playerName}</b></>}
+                </span>
+                {net.rttMs != null && <span>Пинг: <b>{net.rttMs} мс</b></span>}
+              </div>
+              <div className="rc-net-note">
+                {net.role === 'host'
+                  ? 'Вы — хост: физика и попадания считаются у вас.'
+                  : 'Вы — гость: сцену считает хост, ввод уходит командами.'}
+              </div>
+              <button className="rc-btn-ghost rc-btn--wide" onClick={leaveRoom}>
+                ✕ Выйти из комнаты
+              </button>
+            </>
+          )}
+        </PanelCard>
+
+        <PanelCard
           title="Пульт"
           className="rc-card--dock"
           aside={<span className="rc-tag">{MODE_LABEL[settings.mode]}</span>}
         >
           <Segmented
             value={settings.mode}
-            options={MODE_OPTIONS}
+            options={modeOptions}
             onChange={switchMode}
             columns={2}
             ariaLabel="Режим сцены"
@@ -510,12 +756,19 @@ export const RocketCanvas: React.FC = () => {
               </>
             ) : (
               <>
-                <span>Столкновения: <b>{hud.collisions}</b></span>
+                {net.role !== 'guest' && <span>Столкновения: <b>{hud.collisions}</b></span>}
                 {!isChase && <span>Цели: <b>{hud.targets}</b></span>}
                 {isChase && <span>Скорость: <b>{hud.speed}</b></span>}
               </>
             )}
           </div>
+
+          {net.role !== 'solo' && !isRange && !isDefense && (
+            <div className="rc-substat rc-substat--net">
+              <span>Хост: <b>{hud.hitsP1}</b></span>
+              <span>Гость: <b>{hud.hitsP2}</b></span>
+            </div>
+          )}
 
           {isRange && (
             <div className="rc-fuel">
@@ -1032,6 +1285,21 @@ export const RocketCanvas: React.FC = () => {
             <span className="rc-paused-icon">⏸</span>
             <b>ПАУЗА</b>
             <button className="rc-btn-primary" onClick={togglePause}>Продолжить</button>
+          </div>
+        </div>
+      )}
+
+      {net.role === 'guest' && net.hostPaused && (
+        <div className="rc-paused">
+          <div
+            className="rc-paused-card"
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerMove={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+          >
+            <span className="rc-paused-icon">⏸</span>
+            <b>ХОСТ НА ПАУЗЕ</b>
+            <span className="rc-paused-note">Ждём продолжения от хоста</span>
           </div>
         </div>
       )}

@@ -1,5 +1,19 @@
 /* Синтезированный звук: рокот двигателя, взрыв, пуск, щелчок установки, срыв двигателя */
 
+/*
+ * Событие для сетевого «тапа»: хост транслирует гостю только те звуки,
+ * которые не приходят вместе с пространственным FX (boom/whoosh/sputter
+ * движок отправляет отдельно, с координатами).
+ */
+export type AudioTapEvent =
+  | { k: 'blip'; f: number }
+  | { k: 'lock' }
+  | { k: 'wave' }
+  | { k: 'ciws' }
+  | { k: 'steam' };
+
+export type AudioTap = (event: AudioTapEvent) => void;
+
 export class RocketAudio {
   private ctx: AudioContext | null = null;
   private master: GainNode | null = null;
@@ -9,6 +23,24 @@ export class RocketAudio {
   private noise: AudioBuffer | null = null;
   private muted = false;
   private appliedMuted: boolean | null = null;
+  private tap: AudioTap | null = null;
+
+  setTap(tap: AudioTap | null) {
+    this.tap = tap;
+  }
+
+  /* Панорама по X сцены: -1 слева, +1 справа. */
+  private panned(ctx: AudioContext, master: AudioNode, pan: number): AudioNode {
+    if (!Number.isFinite(pan) || Math.abs(pan) < 0.02) return master;
+    try {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.max(-1, Math.min(1, pan));
+      panner.connect(master);
+      return panner;
+    } catch {
+      return master;
+    }
+  }
 
   private makeNoise(ctx: AudioContext, dur: number) {
     const buf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * dur), ctx.sampleRate);
@@ -92,12 +124,13 @@ export class RocketAudio {
     }
   }
 
-  boom(power: number) {
+  boom(power: number, pan = 0) {
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master || !this.noise || this.muted) return;
     try {
       const t = ctx.currentTime;
+      const dest = this.panned(ctx, master, pan);
       const src = ctx.createBufferSource();
       src.buffer = this.noise;
       const lp = ctx.createBiquadFilter();
@@ -109,7 +142,7 @@ export class RocketAudio {
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
       src.connect(lp);
       lp.connect(g);
-      g.connect(master);
+      g.connect(dest);
       src.start(t, Math.random() * 0.6, 0.62);
 
       const osc = ctx.createOscillator();
@@ -120,7 +153,7 @@ export class RocketAudio {
       og.gain.setValueAtTime(Math.min(0.4, 0.26 * power), t);
       og.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
       osc.connect(og);
-      og.connect(master);
+      og.connect(dest);
       osc.start(t);
       osc.stop(t + 0.5);
     } catch {
@@ -128,12 +161,13 @@ export class RocketAudio {
     }
   }
 
-  whoosh() {
+  whoosh(pan = 0) {
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master || !this.noise || this.muted) return;
     try {
       const t = ctx.currentTime;
+      const dest = this.panned(ctx, master, pan);
       const src = ctx.createBufferSource();
       src.buffer = this.noise;
       const bp = ctx.createBiquadFilter();
@@ -146,7 +180,7 @@ export class RocketAudio {
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
       src.connect(bp);
       bp.connect(g);
-      g.connect(master);
+      g.connect(dest);
       src.start(t, Math.random() * 0.8, 0.36);
     } catch {
       /* noop */
@@ -196,6 +230,7 @@ export class RocketAudio {
   }
 
   blip(freq: number) {
+    if (Number.isFinite(freq) && freq > 0) this.tap?.({ k: 'blip', f: freq });
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master || this.muted) return;
@@ -220,6 +255,7 @@ export class RocketAudio {
 
   /* Короткая очередь зенитки: сухой щелчок + высокочастотный выхлоп. */
   ciws() {
+    this.tap?.({ k: 'ciws' });
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master || this.muted) return;
@@ -257,6 +293,7 @@ export class RocketAudio {
 
   /* Перегрев зенитки: стравливание пара, шипение через полосу. */
   steam() {
+    this.tap?.({ k: 'steam' });
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master || !this.noise || this.muted) return;
@@ -284,6 +321,7 @@ export class RocketAudio {
 
   /* Захват цели: два коротких восходящих сигнала. */
   lock() {
+    this.tap?.({ k: 'lock' });
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master || this.muted) return;
@@ -308,6 +346,7 @@ export class RocketAudio {
 
   /* Сигнал новой волны. */
   waveAlarm() {
+    this.tap?.({ k: 'wave' });
     const ctx = this.ctx;
     const master = this.master;
     if (!ctx || !master || this.muted) return;
@@ -331,6 +370,7 @@ export class RocketAudio {
   }
 
   destroy() {
+    this.tap = null;
     try { this.engineSrc?.stop(); } catch { /* noop */ }
     try { void this.ctx?.close(); } catch { /* noop */ }
     this.engineSrc = null;

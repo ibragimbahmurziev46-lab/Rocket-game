@@ -401,6 +401,17 @@
 
 .rc-substat b { color: var(--text); font-variant-numeric: tabular-nums; }
 
+/* Счёт по игрокам в сетевой игре: у хоста и гостя свои попадания. */
+.rc-substat--net {
+  padding: 6px 9px;
+  border-radius: 9px;
+  background: rgba(99, 224, 255, 0.06);
+  border: 1px solid rgba(99, 224, 255, 0.16);
+}
+
+.rc-substat--net b { color: var(--accent, #63e0ff); }
+
+
 /* Индикатор топлива */
 .rc-fuel {
   padding: 8px 9px;
@@ -821,6 +832,12 @@
 
 .rc-paused-icon { font-size: 26px; color: var(--warn); }
 
+.rc-paused-note {
+  font-size: 11px;
+  letter-spacing: 1px;
+  color: color-mix(in srgb, var(--text) 62%, transparent);
+}
+
 /* Поражение в режиме обороны: компактная плашка с рестартом. */
 .rc-defense-restart {
   position: absolute;
@@ -894,3 +911,151 @@
 @media (prefers-reduced-motion: reduce) {
   .rc-top, .rc-panel, .rc-toast, .rc-fuel-fill.low, .rc-chip--pause { animation: none; }
 }
+
+/* ===== Сетевой режим (2 игрока) ===== */
+.rc-chip--net {
+  color: var(--dim);
+  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.05);
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-chip--net-on {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 65%, transparent);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+}
+
+.rc-net-tag.on {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 50%, transparent);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
+
+.rc-ctl--text .rc-ctl-head { margin-bottom: 4px; }
+
+.rc-input {
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(4, 7, 16, 0.62);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  letter-spacing: 0.4px;
+  outline: none;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.rc-input::placeholder { color: color-mix(in srgb, var(--dim) 70%, transparent); }
+
+.rc-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.rc-input--code {
+  flex: 1;
+  min-width: 0;
+  font-weight: 700;
+  letter-spacing: 2px;
+  text-transform: uppercase;
+}
+
+.rc-net-create { width: 100%; padding: 9px 12px; font-size: 12px; }
+
+.rc-net-join { display: flex; gap: 6px; align-items: stretch; }
+.rc-net-join .rc-btn-ghost { flex-shrink: 0; padding: 7px 12px; }
+
+.rc-net-code-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+}
+
+.rc-net-label {
+  display: block;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--dim);
+}
+
+.rc-net-code {
+  display: block;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 4px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.rc-net-copy {
+  flex-shrink: 0;
+  width: 32px; height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--accent);
+  font-size: 14px;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+
+.rc-net-copy:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.rc-net-copy.on { color: var(--ok); border-color: var(--ok); }
+
+.rc-net-status {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--dim);
+}
+
+.rc-net-dot {
+  flex-shrink: 0;
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: var(--dim);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--dim) 60%, transparent);
+}
+
+.rc-net-status--connected { color: var(--text); }
+.rc-net-status--connected .rc-net-dot { background: var(--ok); box-shadow: 0 0 10px var(--ok); }
+.rc-net-status--waiting .rc-net-dot,
+.rc-net-status--opening .rc-net-dot,
+.rc-net-status--connecting .rc-net-dot {
+  background: var(--warn);
+  box-shadow: 0 0 10px var(--warn);
+  animation: rc-blink 1.1s steps(2, end) infinite;
+}
+.rc-net-status--error { color: var(--hot); }
+.rc-net-status--error .rc-net-dot { background: var(--hot); box-shadow: 0 0 10px var(--hot); }
+
+.rc-net-error {
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--hot) 45%, transparent);
+  background: color-mix(in srgb, var(--hot) 12%, transparent);
+  color: color-mix(in srgb, var(--hot) 80%, #fff);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
+
+.rc-net-note {
+  color: var(--dim);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
