@@ -31,6 +31,7 @@
 - [Звук](#-звук)
 - [Палитры](#-палитры)
 - [Установка как приложение](#-установка-как-приложение)
+- [Автодеплой на GitHub Pages](#-автодеплой-на-github-pages)
 - [npm-скрипты](#-npm-скрипты)
 - [Решение проблем](#-решение-проблем)
 - [Доступность и адаптив](#-доступность-и-адаптив)
@@ -552,6 +553,40 @@ npx tauri build     # ~8 МБ вместо ~150 МБ
 ```
 
 Требует Rust и Visual Studio Build Tools (C++).
+
+---
+
+## 🚀 Автодеплой на GitHub Pages
+
+Один пуш в `main` → GitHub Actions собирает `./frontend` и публикует сайт.
+
+**Файл workflow:** `.github/workflows/deploy.yml` (путь обязателен — иначе GitHub его не увидит).
+
+Что делает пайплайн:
+
+| Шаг | Действие |
+|---|---|
+| `push` в `main` (или ручной `Run workflow`) | запуск |
+| Setup Node 20 + cache npm | зависимости ставятся из `frontend/package-lock.json` (`npm ci`, при рассинхроне — `npm install`) |
+| Build | `npx vite build --mode pages` в папке `frontend` |
+| Upload artifact | `frontend/dist` |
+| Deploy | `actions/deploy-pages` → сайт на Pages |
+
+**Секреты не нужны.** Ни `SSH_PRIVATE_KEY`, ни токены, ни IP-адреса: используются встроенные `GITHUB_TOKEN` и OIDC (`permissions: pages: write`, `id-token: write`).
+
+Единственная ручная настройка в репозитории:
+
+> **Settings → Pages → Build and deployment → Source: `GitHub Actions`**
+
+`base` для ассетов считается автоматически: `vite.config.ts` берёт имя репозитория из `GITHUB_REPOSITORY`, поэтому ссылка вида `/Rocket-game/assets/...` подставляется без правок кода. Локально имя репозитория можно переопределить переменной `REPO` в `vite.config.ts`.
+
+Результат: **https://&lt;логин&gt;.github.io/&lt;репозиторий&gt;/** — например `https://ibragimbahmurziev46-lab.github.io/Rocket-game/`.
+
+```bash
+# тоже самое руками, без CI (публикует ветку gh-pages)
+cd frontend
+npm run deploy
+```
 
 ---
 

@@ -1,5 +1,10 @@
 name: Deploy to GitHub Pages
 
+# Автодеплой статической сборки из ./frontend на GitHub Pages.
+# Секреты (secrets.*) НЕ требуются: используется встроенный GITHUB_TOKEN и OIDC.
+# Единственная ручная настройка в GitHub:
+#   Settings → Pages → Build and deployment → Source: "GitHub Actions"
+
 on:
   push:
     branches: [main]
@@ -12,7 +17,7 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -25,13 +30,17 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
 
       - name: Install deps
         working-directory: ./frontend
-        run: npm install
+        # npm ci строго по lock-файлу; если lock рассинхронизирован — обычный npm install
+        run: npm ci || npm install
 
       - name: Build
         working-directory: ./frontend
+        # base = "/<имя репозитория>/" вычисляется в vite.config.ts из GITHUB_REPOSITORY
         run: npx vite build --mode pages
 
       - name: Setup Pages

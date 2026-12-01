@@ -39,3 +39,19 @@ Thumbs.db
 .cache/
 .temp/
 .eslintcache
+.vite/
+*.tsbuildinfo
+
+# тесты и покрытие
+coverage/
+
+# python (venv и кэш байткода)
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+
+# системный мусор Windows
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
