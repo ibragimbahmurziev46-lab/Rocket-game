@@ -1,10 +1,157 @@
 /* Общие типы, палитры и математика проекта */
 
 
-export type Mode = 'chase' | 'build';
+export type Mode = 'chase' | 'build' | 'range' | 'defense';
 export type PlaceTool = 'target' | 'wall' | 'erase';
 export type ObjKind = 'target' | 'wall';
 export type ThemeKey = 'neon' | 'magma' | 'plasma' | 'emerald';
+
+/* --- Режим «Тир / ПВО» --- */
+
+export type RangeWeapon = 'flak' | 'missile';
+export type RangePath = 'all' | 'horizontal' | 'wave' | 'circle';
+export type RangeMotion = Exclude<RangePath, 'all'>;
+export type RangeTargetKind = 'shield' | 'drone' | 'boat';
+
+export interface RangeTarget {
+  id: number;
+  kind: RangeTargetKind;
+  motion: RangeMotion;
+  x: number; y: number;
+  baseY: number;
+  cx: number; cy: number;
+  orbitR: number; orbitAngle: number;
+  dir: 1 | -1;
+  speedK: number;
+  amp: number;
+  freq: number;
+  phase: number;
+  angle: number;
+  spin: number;
+  r: number;
+  hp: number; maxHp: number;
+  flash: number;
+  score: number;
+  born: number;
+  seed: number;
+}
+
+/* Зенитный снаряд автопушки */
+export interface Shell {
+  id: number;
+  x: number; y: number;
+  px: number; py: number;
+  vx: number; vy: number;
+  life: number; maxLife: number;
+  damage: number;
+  radius: number;
+  /* Кто выпустил снаряд: по умолчанию игрок (зенитки эскадры). */
+  owner?: 'player' | 'enemy';
+}
+
+/* Управляемая ракета ПВО (ЗУР) */
+export interface RangeMissile {
+  id: number;
+  x: number; y: number;
+  px: number; py: number;
+  vx: number; vy: number;
+  angle: number; speed: number;
+  turnRate: number;
+  boost: number;
+  targetId: number | null;
+  aimX: number; aimY: number;
+  life: number;
+  trailAcc: number;
+}
+
+/* --- Режим «Защита» --- */
+
+export type DefenseEnemyKind = 'drone' | 'launcher' | 'warship';
+
+/* Вражеский дрон-камикадзе, мобильная ракетница или корабль охранения. */
+export interface DefenseEnemy {
+  id: number;
+  kind: DefenseEnemyKind;
+  x: number; y: number;
+  vx: number; vy: number;
+  angle: number;
+  speed: number;
+  hp: number; maxHp: number;
+  r: number;
+  fireCd: number;
+  strafe: number;
+  seed: number;
+  flash: number;
+  born: number;
+  /* Длина корпуса корабля охранения в мировых пикселях (только для warship). */
+  length?: number;
+  /* Угол артиллерийских башен: доводится с инерцией, отдельно от корпуса. */
+  aim?: number;
+  /* Вспышка залпа главного калибра (0..1), затухает в симуляции. */
+  muzzle?: number;
+  /* Полоса хода: 0 — у горизонта, 1 — на переднем плане. */
+  lane?: number;
+  /* Фаза маневрирования: свой синусоидальный ход у каждого корабля. */
+  maneuver?: number;
+  /* Сглаженная прочность для плавной полоски HP (обновляется в симуляции). */
+  hpView?: number;
+  /* Корабельный CIWS: свой угол ствола, пауза и вспышка очереди. */
+  ciwsAngle?: number;
+  ciwsCd?: number;
+  ciwsFlash?: number;
+}
+
+/* Ракета игрока: тяжёлая (по захвату), бустер кассеты или суббоеголовка. */
+export interface DefenseMissile {
+  id: number;
+  kind: 'heavy' | 'booster' | 'sub';
+  x: number; y: number;
+  px: number; py: number;
+  vx: number; vy: number;
+  angle: number;
+  speed: number;
+  turnRate: number;
+  targetId: number | null;
+  aimX: number; aimY: number;
+  life: number;
+  fuse: number;
+  damage: number;
+  blast: number;
+  trailAcc: number;
+  /* Запас прочности под огонь корабельных CIWS: суббоеголовка — 1, бустер — 2. */
+  hp?: number;
+  /* Бустер кассеты: сколько ещё лететь до раскрытия и точка прицеливания. */
+  splitIn?: number;
+  splitX?: number;
+  splitY?: number;
+}
+
+/* Вражеская ракета ракетницы или короткая очередь дрона. */
+export interface DefenseEnemyShot {
+  id: number;
+  kind: 'missile' | 'burst';
+  x: number; y: number;
+  px: number; py: number;
+  vx: number; vy: number;
+  angle: number;
+  speed: number;
+  turnRate: number;
+  life: number;
+  damage: number;
+  radius: number;
+  trailAcc: number;
+  /* Модуль крейсера, в который наводится ракета (если выбран). */
+  moduleId?: string | null;
+  /* Корабль охранения, в который наводится ракета (вместо флагмана). */
+  escortId?: number | null;
+}
+
+export interface ScorePopup {
+  x: number; y: number;
+  text: string;
+  t: number; life: number;
+  color: string;
+}
 
 export interface Particle {
   x: number; y: number;
@@ -14,6 +161,8 @@ export interface Particle {
   type: 'flame' | 'smoke' | 'spark' | 'debris';
   color?: string;
   seed: number;
+  /* Частица выхлопа: держим её строго по оси двигателя. */
+  aligned?: boolean;
 }
 
 export interface SceneObject {
@@ -88,6 +237,25 @@ export interface Settings {
   reloadTime: number;
   autoPatrol: boolean;
   showLock: boolean;
+
+  // Тир / ПВО
+  rangeWeapon: RangeWeapon;
+  rangeRate: number;        // выстрелов в секунду у автопушки
+  rangeSalvo: number;       // ракет в залпе ЗУР
+  rangeReload: number;      // перезарядка пусковых контейнеров, с
+  rangeTurn: number;        // скорость поворота башни, °/с
+  rangeTargetCount: number; // сколько целей держать на экране
+  rangeTargetSpeed: number; // базовая скорость целей, px/с
+  rangePath: RangePath;     // какие траектории разрешены
+
+  // Защита
+  defenseMaxHp: number;       // прочность крейсера
+  defenseDifficulty: number;  // 1–5: плотность и сила волн
+  defenseCooling: number;     // скорость охлаждения зенитки, %/с
+  defenseReload1: number;     // перезарядка кассетной установки, с
+  defenseReload2: number;     // перезарядка тяжёлой ракеты, с
+  defenseHeavySalvo: number;  // тяжёлых ракет в серии по E (1–4)
+  defenseCiwsRate: number;    // множитель скорострельности зениток (0.5–2.5)
 }
 
 
@@ -97,6 +265,7 @@ export interface Rocket {
   x: number; y: number;
   px: number; py: number;
   angle: number; speed: number;
+  turnRate: number;
   vx: number; vy: number;
   targetId: number | null;
   trailAcc: number;
@@ -260,21 +429,62 @@ export const DEFAULTS: Settings = {
   reloadTime: 2.5,
   autoPatrol: true,
   showLock: true,
+  // Тир / ПВО
+  rangeWeapon: 'flak',
+  rangeRate: 6,
+  rangeSalvo: 2,
+  rangeReload: 2.4,
+  rangeTurn: 160,
+  rangeTargetCount: 5,
+  rangeTargetSpeed: 90,
+  rangePath: 'all',
+  // Защита
+  defenseMaxHp: 150,
+  defenseDifficulty: 2,
+  defenseCooling: 26,
+  defenseReload1: 7,
+  defenseReload2: 4.5,
+  defenseHeavySalvo: 2,
+  defenseCiwsRate: 1,
 };
 
 export const MODE_LABEL: Record<Mode, string> = {
   chase: 'Погоня',
-  build: 'Цели / Постройки',
+  build: 'Полигон',
+  range: 'Тир / ПВО',
+  defense: 'Защита',
 };
 
 export const TARGET_HP = 1;
 export const WALL_HP = 3;
-export const NOSE_LEN = 56;      // кончик боевого обтекателя
-export const NOZZLE_LEN = 54;    // срез сопла
-export const BODY_R = 7;         // радиус корпуса
+/* Локальные координаты единой модели ракеты (до умножения на масштаб). */
+export const NOSE_LEN = 28;      // кончик боевого обтекателя
+export const NOZZLE_LEN = 24;    // срез сопла: отсюда начинается пламя и шлейф
+export const BODY_R = 6;         // радиус корпуса
 export const MAX_PARTICLES = 1200;
-export const MAX_ROCKETS_HARD = 14;
+export const MAX_ROCKETS_HARD = 28;
 export const MAX_WRECKS = 10;
+/* Предохранители режима «Тир / ПВО» */
+export const MAX_SHELLS_HARD = 40;
+export const MAX_RANGE_MISSILES_HARD = 24;
+/* Предохранители режима «Защита» */
+export const MAX_DEFENSE_ENEMIES_HARD = 26;
+/* Кассета раскрывается на 7 суббоеголовок: потолок поднят под несколько бустеров. */
+export const MAX_DEFENSE_MISSILES_HARD = 56;
+/* Пять зениток эскадры и корабельные CIWS держат больше снарядов в воздухе. */
+export const MAX_DEFENSE_SHELLS_HARD = 96;
+export const MAX_DEFENSE_ENEMY_SHOTS_HARD = 28;
+/* Широкий обзор сцены обороны: камера фиксирована, масштаб задаёт композицию. */
+export const DEFENSE_VIEW_SCALE = 0.72;
+export const DEFENSE_SUB_SCALE = 0.4 * DEFENSE_VIEW_SCALE;
+export const DEFENSE_HEAVY_SCALE = 0.62 * DEFENSE_VIEW_SCALE;
+/* Наведение: радиус поиска новой цели при потере текущей (px) */
+export const RETARGET_RADIUS = 420;
+/* Мягкий предел числа ракет в воздухе: выше него шлейф прореживается */
+export const TRAIL_SOFT_LIMIT = 6;
+/* Залп ЗУР: максимум ракет и интервал между пусками соседних ракет */
+export const RANGE_SALVO_MAX = 10;
+export const RANGE_SALVO_GAP = 0.1;
 
 export const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
 export const rand = (a: number, b: number) => a + Math.random() * (b - a);

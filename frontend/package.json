@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "verify:retarget": "node scripts/verify-retarget.mjs",
+    "verify:defense": "node scripts/verify-defense.mjs",
+    "verify:modes": "node scripts/verify-modes.mjs",
     "preview": "vite preview",
     "icons": "node scripts/make-icons.mjs",
     "deploy": "vite build --mode pages && gh-pages -d dist",

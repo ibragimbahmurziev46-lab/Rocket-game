@@ -218,6 +218,118 @@ export class RocketAudio {
     }
   }
 
+  /* Короткая очередь зенитки: сухой щелчок + высокочастотный выхлоп. */
+  ciws() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      if (this.noise) {
+        const src = ctx.createBufferSource();
+        src.buffer = this.noise;
+        const hp = ctx.createBiquadFilter();
+        hp.type = 'highpass';
+        hp.frequency.value = 1400;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.035, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.055);
+        src.connect(hp);
+        hp.connect(g);
+        g.connect(master);
+        src.start(t, Math.random() * 0.9, 0.06);
+      }
+      const osc = ctx.createOscillator();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(150 + Math.random() * 40, t);
+      osc.frequency.exponentialRampToValueAtTime(60, t + 0.04);
+      const og = ctx.createGain();
+      og.gain.setValueAtTime(0.025, t);
+      og.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+      osc.connect(og);
+      og.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.06);
+    } catch {
+      /* noop */
+    }
+  }
+
+  /* Перегрев зенитки: стравливание пара, шипение через полосу. */
+  steam() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || !this.noise || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noise;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.Q.value = 0.7;
+      bp.frequency.setValueAtTime(2600, t);
+      bp.frequency.exponentialRampToValueAtTime(700, t + 0.6);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, t);
+      g.gain.exponentialRampToValueAtTime(0.075, t + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.65);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(master);
+      src.start(t, Math.random() * 0.5, 0.7);
+    } catch {
+      /* noop */
+    }
+  }
+
+  /* Захват цели: два коротких восходящих сигнала. */
+  lock() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      [880, 1320].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(freq, t + i * 0.075);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.03, t + i * 0.075);
+        g.gain.exponentialRampToValueAtTime(0.001, t + i * 0.075 + 0.07);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(t + i * 0.075);
+        osc.stop(t + i * 0.075 + 0.08);
+      });
+    } catch {
+      /* noop */
+    }
+  }
+
+  /* Сигнал новой волны. */
+  waveAlarm() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      [392, 587, 784].forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(freq, t + i * 0.12);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.045, t + i * 0.12);
+        g.gain.exponentialRampToValueAtTime(0.001, t + i * 0.12 + 0.18);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(t + i * 0.12);
+        osc.stop(t + i * 0.12 + 0.2);
+      });
+    } catch {
+      /* noop */
+    }
+  }
+
   destroy() {
     try { this.engineSrc?.stop(); } catch { /* noop */ }
     try { void this.ctx?.close(); } catch { /* noop */ }
