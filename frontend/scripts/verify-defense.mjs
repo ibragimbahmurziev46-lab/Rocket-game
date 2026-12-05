@@ -12,7 +12,8 @@ const server = await createServer({
 });
 
 const { RocketEngine } = await server.ssrLoadModule('/src/rocket/engine.ts');
-const { DEFAULTS } = await server.ssrLoadModule('/src/rocket/config.ts');
+const { DEFAULTS, MAX_DEFENSE_ENEMIES_HARD, MAX_DEFENSE_ENEMY_SHOTS_HARD } =
+  await server.ssrLoadModule('/src/rocket/config.ts');
 const systems = await server.ssrLoadModule('/src/modules_engine/defenseSystems.ts');
 const tuning = await server.ssrLoadModule('/src/modules_engine/defenseTuning.ts');
 
@@ -283,6 +284,33 @@ const enemyMissile = (id, x, y) => ({
   e.defense.hp = 1;
   e.damageDefenseCruiser(80, e.defense.x, e.defense.y);
   check('Флагман: гибель завершает миссию', e.defense.over && !e.defense.victory);
+}
+
+/* 3e. Гибель внутри цикла вражеских выстрелов очищает очередь и не роняет индекс. */
+{
+  const e = makeEngine();
+  e.defense.hp = 1;
+  for (const escort of e.defense.escorts) escort.alive = false;
+  const rect = e.defenseCruiserRect();
+  const cx = rect.x + rect.w / 2;
+  const cy = rect.y + rect.h / 2;
+  e.defense.enemyShots = [{
+    id: e.nextId++, kind: 'burst',
+    x: cx, y: cy, px: cx, py: cy,
+    vx: 0, vy: 0, angle: 0, speed: 0,
+    life: 0, damage: 50, radius: 4, trailAcc: 0,
+  }];
+
+  let error = '';
+  try {
+    e.updateDefenseEnemyShots(1 / 60);
+  } catch (err) {
+    error = err?.message ?? String(err);
+  }
+  check('Флагман: гибель в цикле выстрелов без исключения',
+    !error && e.defense.over, error || `hp=${e.defense.hp}`);
+  check('Флагман: очередь выстрелов очищена при гибели',
+    e.defense.enemyShots.length === 0, `${e.defense.enemyShots.length}`);
 }
 
 
@@ -635,7 +663,7 @@ const enemyMissile = (id, x, y) => ({
     ) === null);
 }
 
-/* 13. Плотность воздушных волн: с каждой волной больше дронов и ракетниц. */
+/* 13. Плотность воздушных волн: отряды 3–5 дронов + 1–2 ракетницы. */
 {
   const e = makeEngine();
   e.defense.wave = 0;
@@ -654,6 +682,140 @@ const enemyMissile = (id, x, y) => ({
   check('Волны: плотность растёт с номером волны', d3 > d1 && l3 >= l1,
     `волна1: ${d1} дронов/${l1} ракетниц, волна3: ${d3}/${l3}`);
   check('Волны: в очереди всегда есть носители ракет', l1 >= 1 && l3 >= 2);
+}
+
+/* 13b. Эталон баланса: сложность 5 / волна 5 — 16 дронов и 6 ракетниц. */
+{
+  const e = makeEngine();
+  e.settings.defenseDifficulty = 5;
+  e.defense.wave = 4;
+  e.startDefenseWave();
+  const wave = e.defense.spawnQueue.slice();
+  const drones = wave.filter((k) => k === 'drone').length;
+  const launchers = wave.filter((k) => k === 'launcher').length;
+  const warships = wave.filter((k) => k === 'warship').length;
+
+  check('Волны: сложность 5 / волна 5 — 16 дронов', drones === 16, `${drones}`);
+  check('Волны: сложность 5 / волна 5 — 6 ракетниц', launchers === 6, `${launchers}`);
+  check('Волны: сложность 5 / волна 5 — 2 корабля охранения', warships === 2, `${warships}`);
+  check('Волны: волна 5 помещается в потолок врагов',
+    drones + launchers + warships <= MAX_DEFENSE_ENEMIES_HARD,
+    `${drones + launchers + warships}/${MAX_DEFENSE_ENEMIES_HARD}`);
+
+  const airSquads = e.defense.squads.filter((squad) => squad.some((k) => k !== 'warship'));
+  check('Отряды: сложность 5 / волна 5 — четыре воздушных отряда',
+    airSquads.length === 4, `${airSquads.length}`);
+  check('Отряды: в каждом 3–5 дронов и 1–2 ракетницы',
+    airSquads.every((squad) => {
+      const dd = squad.filter((k) => k === 'drone').length;
+      const ll = squad.filter((k) => k === 'launcher').length;
+      return dd >= tuning.SQUAD_DRONE_MIN && dd <= tuning.SQUAD_DRONE_MAX
+        && ll >= tuning.SQUAD_LAUNCHER_MIN && ll <= tuning.SQUAD_LAUNCHER_MAX;
+    }),
+    airSquads.map((squad) =>
+      `${squad.filter((k) => k === 'drone').length}д/${squad.filter((k) => k === 'launcher').length}р`,
+    ).join(', '));
+}
+
+/* 13c. Отряд выходит одной пачкой компактным клином, а не по одному. */
+{
+  const e = makeEngine();
+  e.settings.defenseDifficulty = 5;
+  e.defense.wave = 4;
+  e.startDefenseWave();
+  const squad = e.defense.squads[0].filter((k) => k !== 'warship');
+  e.defense.squads = [squad.slice()];
+  e.defense.spawnQueue = squad.slice();
+  e.defense.enemies = [];
+  e.defense.spawnTimer = 0;
+  e.defense.waveActive = true;
+  e.updateDefense(1 / 60);
+
+  const spawned = e.defense.enemies.slice();
+  check('Отряды: спавн выходит всей пачкой',
+    spawned.length === squad.length && squad.length >= 4,
+    `${spawned.length}/${squad.length}`);
+  const points = new Set(spawned.map((en) => `${Math.round(en.x)}/${Math.round(en.y)}`));
+  check('Отряды: враги не слипаются в одну точку',
+    points.size === spawned.length, [...points].join(' | '));
+
+  let spread = 0;
+  for (let i = 0; i < spawned.length; i++) {
+    for (let j = i + 1; j < spawned.length; j++) {
+      spread = Math.max(spread, Math.hypot(
+        spawned[i].x - spawned[j].x,
+        spawned[i].y - spawned[j].y,
+      ));
+    }
+  }
+  check('Отряды: клин компактный (разброс < 260 px)', spread > 1 && spread < 260,
+    `разброс=${spread.toFixed(0)} px`);
+  check('Отряды: после выхода пачки очередь пуста',
+    e.defense.squads.length === 0 && e.defense.spawnQueue.length === 0);
+}
+
+/* 13d. Скорость дронов и ракетниц: +25 %, в коридоре 20–30 %. */
+{
+  const e = makeEngine();
+  e.settings.defenseDifficulty = 5;
+  e.defense.wave = 5;
+  e.defense.enemies = [];
+  e.spawnDefenseEnemy('drone');
+  const drone = e.defense.enemies.at(-1);
+  e.spawnDefenseEnemy('launcher');
+  const launcher = e.defense.enemies.at(-1);
+
+  const oldDrone = (92 + 5 * 7 + 5 * 3) * Math.min(1.45, 1 + (5 - 1) * 0.12);
+  const oldLauncher = 44 + 5 * 2.2;
+  check('Скорость: дрон быстрее прежнего на 25 %',
+    Math.abs(drone.speed - oldDrone * tuning.ENEMY_SPEED_MULT) < 1e-6,
+    `${drone.speed.toFixed(1)} вместо ${oldDrone.toFixed(1)} px/s`);
+  check('Скорость: ракетница быстрее прежней на 25 %',
+    Math.abs(launcher.speed - oldLauncher * tuning.ENEMY_SPEED_MULT) < 1e-6,
+    `${launcher.speed.toFixed(1)} вместо ${oldLauncher.toFixed(1)} px/s`);
+  check('Скорость: прибавка в коридоре 20–30 %',
+    tuning.ENEMY_SPEED_MULT >= 1.2 && tuning.ENEMY_SPEED_MULT <= 1.3,
+    `×${tuning.ENEMY_SPEED_MULT}`);
+}
+
+/* 13e. Потолок вражеских выстрелов выдерживает шесть ракетниц. */
+{
+  const e = makeEngine();
+  e.settings.defenseDifficulty = 5;
+  e.defense.wave = 5;
+  e.defense.enemies = [];
+  e.defense.enemyShots = [];
+  for (let i = 0; i < 6; i++) e.spawnDefenseEnemy('launcher');
+  const launcher = e.defense.enemies[0];
+  for (let i = 0; i < MAX_DEFENSE_ENEMY_SHOTS_HARD + 8; i++) {
+    e.spawnDefenseEnemyShot(launcher, 'missile');
+  }
+  check('Лимиты: потолок вражеских выстрелов поднят под отряды',
+    MAX_DEFENSE_ENEMY_SHOTS_HARD >= 36, `${MAX_DEFENSE_ENEMY_SHOTS_HARD}`);
+  check('Лимиты: шесть ракетниц держат полный залп в воздухе',
+    e.defense.enemyShots.length === MAX_DEFENSE_ENEMY_SHOTS_HARD,
+    `${e.defense.enemyShots.length}/${MAX_DEFENSE_ENEMY_SHOTS_HARD}`);
+}
+
+/* 13f. Сложность по умолчанию: к пятой волне плотность тоже удваивается. */
+{
+  const e = makeEngine();
+  e.defense.wave = 0;
+  e.startDefenseWave();
+  const first = e.defense.spawnQueue.slice();
+  const d1 = first.filter((k) => k === 'drone').length;
+  const l1 = first.filter((k) => k === 'launcher').length;
+
+  e.defense.wave = 4;
+  e.startDefenseWave();
+  const fifth = e.defense.spawnQueue.slice();
+  const d5 = fifth.filter((k) => k === 'drone').length;
+  const l5 = fifth.filter((k) => k === 'launcher').length;
+
+  check('Волны: сложность 2 / волна 5 — 16 дронов', d5 === 16, `${d5}`);
+  check('Волны: сложность 2 / волна 5 — 6 ракетниц', l5 === 6, `${l5}`);
+  check('Волны: старт сложности 2 мягче финала', d1 < d5 && l1 < l5,
+    `волна1: ${d1}/${l1}, волна5: ${d5}/${l5}`);
 }
 
 await server.close();

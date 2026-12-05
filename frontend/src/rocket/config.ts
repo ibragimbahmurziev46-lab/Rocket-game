@@ -1,7 +1,7 @@
 /* Общие типы, палитры и математика проекта */
 
 
-export type Mode = 'chase' | 'build' | 'range' | 'defense';
+export type Mode = 'chase' | 'build' | 'range' | 'defense' | 'boss';
 export type PlaceTool = 'target' | 'wall' | 'erase';
 export type ObjKind = 'target' | 'wall';
 export type ThemeKey = 'neon' | 'magma' | 'plasma' | 'emerald';
@@ -256,6 +256,12 @@ export interface Settings {
   defenseReload2: number;     // перезарядка тяжёлой ракеты, с
   defenseHeavySalvo: number;  // тяжёлых ракет в серии по E (1–4)
   defenseCiwsRate: number;    // множитель скорострельности зениток (0.5–2.5)
+
+  // Дредноут
+  bossDifficulty: number;     // 1–5: темп огня башен и сила «ланцетов»
+  bossSalvo: number;          // ракет в залпе платформы (1–6)
+  bossReload: number;         // перезарядка пусковой платформы, с
+  bossBaseHp: number;         // прочность береговой платформы
 }
 
 
@@ -446,6 +452,11 @@ export const DEFAULTS: Settings = {
   defenseReload2: 4.5,
   defenseHeavySalvo: 2,
   defenseCiwsRate: 1,
+  // Дредноут
+  bossDifficulty: 2,
+  bossSalvo: 3,
+  bossReload: 0.55,
+  bossBaseHp: 120,
 };
 
 export const MODE_LABEL: Record<Mode, string> = {
@@ -453,7 +464,13 @@ export const MODE_LABEL: Record<Mode, string> = {
   build: 'Полигон',
   range: 'Тир / ПВО',
   defense: 'Защита',
+  boss: 'Дредноут',
 };
+
+/* Режимы, которым нужна детерминированная локальная симуляция без сети. */
+export const OFFLINE_ONLY_MODES: readonly Mode[] = ['boss'];
+
+export const isOfflineOnlyMode = (mode: Mode) => OFFLINE_ONLY_MODES.includes(mode);
 
 export const TARGET_HP = 1;
 export const WALL_HP = 3;
@@ -468,12 +485,14 @@ export const MAX_WRECKS = 10;
 export const MAX_SHELLS_HARD = 40;
 export const MAX_RANGE_MISSILES_HARD = 24;
 /* Предохранители режима «Защита» */
+/* Волна 5 на сложности 5: 16 дронов + 6 ракетниц + 2 корабля = 24 цели. */
 export const MAX_DEFENSE_ENEMIES_HARD = 26;
 /* Кассета раскрывается на 7 суббоеголовок: потолок поднят под несколько бустеров. */
 export const MAX_DEFENSE_MISSILES_HARD = 56;
 /* Пять зениток эскадры и корабельные CIWS держат больше снарядов в воздухе. */
 export const MAX_DEFENSE_SHELLS_HARD = 96;
-export const MAX_DEFENSE_ENEMY_SHOTS_HARD = 28;
+/* Отряды плотнее: шесть ракетниц и дроны вблизи дают больше ракет и очередей. */
+export const MAX_DEFENSE_ENEMY_SHOTS_HARD = 40;
 /* Широкий обзор сцены обороны: камера фиксирована, масштаб задаёт композицию. */
 export const DEFENSE_VIEW_SCALE = 0.72;
 export const DEFENSE_SUB_SCALE = 0.4 * DEFENSE_VIEW_SCALE;

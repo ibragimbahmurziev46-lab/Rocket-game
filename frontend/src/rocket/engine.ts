@@ -6,7 +6,7 @@ import {
   MAX_ROCKETS_HARD, MAX_SHELLS_HARD, MAX_WRECKS,
   NOSE_LEN, NOZZLE_LEN, RANGE_SALVO_GAP, RANGE_SALVO_MAX, RETARGET_RADIUS,
   TARGET_HP, THEMES, TRAIL_SOFT_LIMIT, WALL_HP,
-  clamp, normAngle, rand, segCircle, segRect,
+  clamp, isOfflineOnlyMode, normAngle, rand, segCircle, segRect,
   type Boom, type DefenseEnemy, type DefenseEnemyKind, type DefenseEnemyShot,
   type DefenseMissile, type Dust, type Fighter, type Hardpoint,
   type Mode, type ObjKind, type Particle, type RangeMissile, type RangeMotion,
@@ -39,6 +39,11 @@ import {
   WARSHIP_CIWS_TURN, WARSHIP_DAMAGE_BASE, WARSHIP_DAMAGE_DIFF,
   WARSHIP_DAMAGE_WAVE, WARSHIP_DRIFT, WARSHIP_FIRE_RANGE, WARSHIP_HP_BASE, WARSHIP_SPEED,
   WARSHIP_STANDOFF, WARSHIP_STANDOFF_SWAY, WARSHIP_TURN_RATE,
+  ENEMY_SPEED_MULT, SQUAD_DRONE_MAX, SQUAD_DRONE_MIN, SQUAD_FILE_GAP, SQUAD_GAP_BASE,
+  SQUAD_GAP_DIFF_STEP, SQUAD_GAP_MIN, SQUAD_GAP_WAVE_STEP, SQUAD_JITTER,
+  SQUAD_LAUNCHER_DEPTH, SQUAD_RANK_GAP, SQUAD_RETRY_GAP, WAVE_DRONE_GROWTH,
+  WAVE_DRONES_BASE, WAVE_DRONES_MAX, WAVE_LAUNCHER_EVERY, WAVE_LAUNCHERS_BASE,
+  WAVE_LAUNCHERS_MAX,
 } from '../modules_engine/defenseTuning';
 import type { CiwsState, CruiserModule, DefenseEscort } from '../modules_engine/defenseTypes';
 import {
@@ -47,6 +52,25 @@ import {
 } from '../modules_engine/renderDefense';
 import { drawDefenseSea } from '../modules_engine/renderDefenseSea';
 import { drawRangeUnits } from '../modules_engine/renderRangeUnits';
+import {
+  BOSS_BASE_HP_MAX, BOSS_BASE_HP_MIN, BOSS_CASCADE_TIME, BOSS_FLAK_LIFE,
+  BOSS_FLAK_RADIUS, BOSS_FLAK_SPEED, BOSS_KILL_SCORE, BOSS_LANCE_DAMAGE,
+  BOSS_LANCE_INTERVAL,
+  BOSS_LANCE_LIFE, BOSS_LANCE_RADIUS, BOSS_LANCE_SPEED, BOSS_MISSILE_DAMAGE,
+  BOSS_MISSILE_LIFE, BOSS_MISSILE_SCALE, BOSS_MISSILE_SPEED, BOSS_MISSILE_START_SPEED,
+  BOSS_MISSILE_TURN, BOSS_MODULE_SCORE, BOSS_RELOAD_MAX, BOSS_RELOAD_MIN, BOSS_SALVO_GAP,
+  BOSS_SHIELD_ABSORB, BOSS_TURRET_INTERVAL, BOSS_TURRET_RANGE, BOSS_TURRET_SPREAD,
+  BOSS_TURRET_TURN, MAX_BOSS_MISSILES_HARD, MAX_BOSS_SHOTS_HARD,
+} from '../boss_engine/bossTuning';
+import {
+  bossAbsorb, bossBannerFor, bossHullHp, bossLevelFireMult, bossModuleAtPoint,
+  bossModuleById, bossModuleReadout, bossModuleWorld, bossPatrolPoint, bossPhaseFor,
+  bossPriorityModule, bossShieldStrength, createBossState, damageBossModule, leadPoint,
+} from '../boss_engine/bossSystems';
+import type { BossMissile, BossModule, BossPhase, BossState } from '../boss_engine/bossTypes';
+import {
+  drawBoss, drawBossBanner, drawBossBase, drawBossShots, drawBossStatus,
+} from '../boss_engine/renderBoss';
 
 const isIgniting = (r: Rocket) => !r.powered && r.ignitionTimer !== undefined;
 const sideOrder = (h: Hardpoint) => (h.side === 'left' ? 0 : h.side === 'right' ? 1 : 2);
@@ -106,6 +130,22 @@ export interface HudState {
   defenseEscortsAlive: boolean[];
   /* Остаток ремонта двигателя крейсера (0 — двигатель в норме). */
   defenseEngineStall: number;
+  // Дредноут
+  bossHp: number;
+  bossHpMax: number;
+  bossPhase: BossPhase;
+  bossModules: number[];
+  bossModuleLabels: string[];
+  bossModulesOffline: boolean[];
+  bossOver: boolean;
+  bossVictory: boolean;
+  bossLevel: number;
+  bossBaseHp: number;
+  bossBaseHpMax: number;
+  bossReloadPct: number;
+  /* Ракеты игрока и выстрелы дредноута в воздухе. */
+  bossIncoming: number;
+  bossShieldPct: number;
 }
 
 interface DefenseState {
@@ -123,7 +163,9 @@ interface DefenseState {
   waveActive: boolean;
   waveTimer: number;
   kills: number;
+  /* Плоская очередь волны для HUD/совместимости и сами отряды в порядке выхода. */
   spawnQueue: DefenseEnemyKind[];
+  squads: DefenseEnemyKind[][];
   spawnTimer: number;
   banner: string;
   bannerT: number;
@@ -244,6 +286,7 @@ export class RocketEngine {
     waveTimer: 0,
     kills: 0,
     spawnQueue: [],
+    squads: [],
     spawnTimer: 0,
     banner: '',
     bannerT: 0,
@@ -272,6 +315,12 @@ export class RocketEngine {
 
   private bg: HTMLCanvasElement | null = null;
   private bgTheme: ThemeKey | null = null;
+
+  /* ---------- Дредноут ---------- */
+  /* Состояние рейда живёт всегда: режим офлайн, массивы пусты вне боя. */
+  private boss: BossState = createBossState();
+  /* Флаг сетевой сессии: офлайн-режимы в сети недоступны. */
+  private networkSession = false;
 
   private shake = 0;
   private spawnTimer = 0.3;
@@ -333,6 +382,8 @@ export class RocketEngine {
       this.rangeSpawnTimer = 0;
     } else if (next.mode === 'defense') {
       this.applyDefenseSettings(prev, next);
+    } else if (next.mode === 'boss') {
+      this.applyBossSettings(prev, next);
     }
 
     // Страховка на случай неполного/повторного обновления настроек.
@@ -422,6 +473,14 @@ export class RocketEngine {
       return;
     }
 
+    if (s.mode === 'boss') {
+      // ПКМ — залп по вееру, ЛКМ — одиночный пуск по выбранному модулю.
+      if (this.boss?.over) return;
+      if (button === 2) this.launchBossSalvo();
+      else if (button === 0) this.launchBossMissile();
+      return;
+    }
+
     if (s.mode === 'chase') {
       if (button !== 2) this.launch();
       return;
@@ -452,6 +511,10 @@ export class RocketEngine {
   launch() {
     if (this.settings.mode === 'defense') {
       this.fireDefenseCassette();
+      return;
+    }
+    if (this.settings.mode === 'boss') {
+      this.launchBossSalvo();
       return;
     }
     if (this.settings.mode === 'range') {
@@ -516,6 +579,10 @@ export class RocketEngine {
       this.restartDefense();
       return;
     }
+    if (this.settings.mode === 'boss') {
+      this.restartBoss();
+      return;
+    }
     if (this.settings.mode === 'range') {
       this.resetRange();
       return;
@@ -571,6 +638,7 @@ export class RocketEngine {
       waveTimer: 1.5,
       kills: 0,
       spawnQueue: [],
+      squads: [],
       spawnTimer: 0,
       banner: '',
       bannerT: 0,
@@ -609,6 +677,93 @@ export class RocketEngine {
   restartDefense() {
     if (this.settings.mode !== 'defense') return;
     this.resetDefense(false);
+  }
+
+  /* ---------- Дредноут: публичное API ---------- */
+
+  /* Офлайн-режимы в сетевой сессии недоступны — единая точка проверки для UI. */
+  canEnterMode(mode: Mode) {
+    return !(this.networkSession && isOfflineOnlyMode(mode));
+  }
+
+  setNetworkSession(active: boolean) {
+    this.networkSession = !!active;
+  }
+
+  /* Новый рейд: сброс уровня, модулей, платформы и оружия. */
+  resetBoss(silent = false, level = 1) {
+    const s = this.settings;
+    this.boss = createBossState(
+      level,
+      clamp(s.bossBaseHp, BOSS_BASE_HP_MIN, BOSS_BASE_HP_MAX),
+      clamp(s.bossReload, BOSS_RELOAD_MIN, BOSS_RELOAD_MAX),
+    );
+    this.positionBoss();
+    if (!silent) {
+      this.particles = [];
+      this.booms = [];
+      this.shake = 0;
+      this.audio.bossAlarm();
+      this.onToast({ text: 'Дредноут на орбите: щит → башни → реактор' });
+    }
+  }
+
+  restartBoss() {
+    if (this.settings.mode !== 'boss') return;
+    this.resetBoss(false, 1);
+  }
+
+  /* Следующий корпус: уровень +1, прочность и темп огня выше. */
+  nextBossLevel() {
+    if (this.settings.mode !== 'boss') return;
+    const level = Math.max(1, (this.boss?.level ?? 1) + 1);
+    this.resetBoss(false, level);
+    this.onToast({ text: `Рейд: уровень ${level}` });
+  }
+
+  /* Одиночный пуск ракеты платформы. */
+  launchBossMissile() {
+    if (this.settings.mode !== 'boss') return;
+    const b = this.boss;
+    if (!b || b.over) return;
+    if (b.reload > 0) {
+      this.toastDryFire(`Перезарядка платформы: ${b.reload.toFixed(1)} с`);
+      return;
+    }
+    if (b.missiles.length >= MAX_BOSS_MISSILES_HARD) {
+      this.toastDryFire('Пусковые ячейки пусты');
+      return;
+    }
+    this.spawnBossMissile(b.aim + rand(-0.02, 0.02));
+    b.reload = b.reloadMax;
+    b.baseRecoil = 1;
+    this.audio.whoosh();
+  }
+
+  /* Залп веером: ракеты выходят из ячеек с интервалом BOSS_SALVO_GAP. */
+  launchBossSalvo() {
+    if (this.settings.mode !== 'boss') return;
+    const b = this.boss;
+    if (!b || b.over) return;
+    if (b.reload > 0) {
+      this.toastDryFire(`Перезарядка платформы: ${b.reload.toFixed(1)} с`);
+      return;
+    }
+    const want = clamp(Math.round(this.settings.bossSalvo), 1, 6);
+    const room = Math.max(0, MAX_BOSS_MISSILES_HARD - b.missiles.length);
+    const count = Math.min(want, room);
+    if (count <= 0) {
+      this.toastDryFire('Пусковые ячейки пусты');
+      return;
+    }
+    for (let i = 0; i < count; i++) {
+      const centred = i - (count - 1) / 2;
+      this.spawnBossMissile(b.aim + centred * 0.085 + rand(-0.012, 0.012), i * BOSS_SALVO_GAP);
+    }
+    b.reload = b.reloadMax * (1 + 0.1 * (count - 1));
+    b.baseRecoil = 1;
+    this.audio.whoosh();
+    this.audio.blip(520);
   }
 
   /* Кассетный пуск: одна кассета — один бустер, раскрывающийся на семь ракет. */
@@ -713,6 +868,12 @@ export class RocketEngine {
     this.rangeShots = 0;
     this.rangeSpawnTimer = 0;
     this.paused = false;
+    /* Босс-рейд: гасим массивы, чтобы после destroy() не текли ссылки. */
+    if (this.boss) {
+      this.boss.missiles = [];
+      this.boss.shots = [];
+      this.boss = createBossState();
+    }
   }
 
   /* ---------- API истребителя ---------- */
@@ -1562,7 +1723,6 @@ export class RocketEngine {
   }
 
   private updateDefense(dt: number) {
-    const s = this.settings;
     const d = this.defense;
 
     this.positionDefenseCruiser();
@@ -1620,6 +1780,7 @@ export class RocketEngine {
         d.bannerT = 0;
         this.firing = false;
         d.spawnQueue = [];
+        d.squads = [];
         d.enemies = [];
         d.enemyShots = [];
         d.missiles = [];
@@ -1654,19 +1815,30 @@ export class RocketEngine {
 
     if (d.over) return;
 
-    // Волны: сперва выпускаем очередь спавна, затем ждём зачистки поля.
+    // Волны: отряд выходит целиком каждые несколько секунд, а не по одному.
     if (!d.waveActive) {
       d.waveTimer -= dt;
       if (d.waveTimer <= 0) this.startDefenseWave();
-    } else if (d.spawnQueue.length > 0) {
+    } else if (d.squads.length > 0) {
       d.spawnTimer -= dt;
       if (d.spawnTimer <= 0) {
-        if (d.enemies.length >= MAX_DEFENSE_ENEMIES_HARD) {
-          d.spawnTimer = 0.5;
+        const squad = d.squads[0];
+        const room = MAX_DEFENSE_ENEMIES_HARD - d.enemies.length;
+        if (room <= 0) {
+          d.spawnTimer = SQUAD_RETRY_GAP;
         } else {
-          const kind = d.spawnQueue.shift();
-          if (kind) this.spawnDefenseEnemy(kind);
-          d.spawnTimer = Math.max(0.24, 0.82 - d.wave * 0.035 - s.defenseDifficulty * 0.055);
+          // Сцена заполнена — отряд выходит частями, очередь при этом не теряется.
+          const batch = squad.splice(0, Math.min(room, squad.length));
+          if (batch.length > 0) {
+            this.spawnDefenseSquad(batch);
+            d.spawnQueue.splice(0, batch.length);
+          }
+          if (squad.length === 0) {
+            d.squads.shift();
+            d.spawnTimer = this.defenseSquadGap();
+          } else {
+            d.spawnTimer = SQUAD_RETRY_GAP;
+          }
         }
       }
     } else if (d.enemies.length === 0) {
@@ -1709,27 +1881,124 @@ export class RocketEngine {
     d.banner = `ВОЛНА ${d.wave}`;
     d.bannerT = 0;
 
-    // Воздух плотнее: больше дронов и ракетниц, чтобы кассета и серия находили цели.
-    const drones = 3 + Math.floor((d.wave - 1) * 1.15) + diff;
-    const launchers = 1 + Math.floor((d.wave - 1) / 2) + (diff >= 4 ? 1 : 0);
+    // Плотность держим в целевом коридоре: 12–16 дронов и 4–6 ракетниц.
+    // На сложности 5 / волне 5 выходит ровно 16 дронов и 6 ракетниц.
+    const drones = Math.min(
+      WAVE_DRONES_MAX,
+      WAVE_DRONES_BASE + Math.ceil((d.wave - 1) * WAVE_DRONE_GROWTH) + diff,
+    );
+    const launchers = Math.min(
+      WAVE_LAUNCHERS_MAX,
+      WAVE_LAUNCHERS_BASE
+        + Math.floor((d.wave - 1) / WAVE_LAUNCHER_EVERY)
+        + Math.floor(diff / 2),
+    );
     // Корабли охранения выходят в двух полосах: у горизонта и на переднем плане.
     const warships = Math.min(2, 1 + Math.floor((d.wave - 1) / 3));
-    const queue: DefenseEnemyKind[] = [];
-    for (let i = 0; i < warships; i++) queue.push('warship');
-    for (let i = 0; i < drones; i++) queue.push('drone');
-    for (let i = 0; i < launchers; i++) queue.push('launcher');
-    // Перемешиваем, чтобы тяжёлые цели появлялись в гуще волны.
-    for (let i = queue.length - 1; i > 0; i--) {
+
+    // Воздух выходит тактическими отрядами: 3–5 дронов и 1–2 ракетницы в клине.
+    const airSquads = this.buildDefenseAirSquads(drones, launchers);
+    for (let i = airSquads.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
-      const tmp = queue[i];
-      queue[i] = queue[j];
-      queue[j] = tmp;
+      const tmp = airSquads[i];
+      airSquads[i] = airSquads[j];
+      airSquads[j] = tmp;
     }
-    d.spawnQueue = queue;
+    // Корабли перемежаем с воздушными отрядами, чтобы тяжёлые цели не выходили стаей.
+    const squads: DefenseEnemyKind[][] = [];
+    let airIndex = 0;
+    let shipIndex = 0;
+    while (airIndex < airSquads.length || shipIndex < warships) {
+      if (airIndex < airSquads.length) squads.push(airSquads[airIndex++]);
+      if (shipIndex < warships) {
+        squads.push(['warship']);
+        shipIndex++;
+      }
+    }
+    d.squads = squads;
+    d.spawnQueue = squads.flat();
     this.audio.waveAlarm();
   }
 
-  private spawnDefenseEnemy(kind: DefenseEnemyKind) {
+  /* Делит дронов и ракетниц на отряды 3–5 + 1–2 без потери целей. */
+  private buildDefenseAirSquads(drones: number, launchers: number): DefenseEnemyKind[][] {
+    const minSquads = Math.max(1, Math.ceil(drones / SQUAD_DRONE_MAX));
+    const maxSquads = Math.max(minSquads, Math.floor(drones / SQUAD_DRONE_MIN));
+    const target = clamp(Math.round(drones / 4), minSquads, maxSquads);
+    // В каждом отряде должна быть хотя бы одна ракетница.
+    const count = Math.max(1, Math.min(target, launchers));
+    const droneBase = Math.floor(drones / count);
+    const droneExtra = drones % count;
+    const launcherExtra = Math.max(0, Math.min(count, launchers - count));
+    const squads: DefenseEnemyKind[][] = [];
+    for (let i = 0; i < count; i++) {
+      const squad: DefenseEnemyKind[] = [];
+      const droneCount = droneBase + (i < droneExtra ? 1 : 0);
+      for (let k = 0; k < droneCount; k++) squad.push('drone');
+      const launcherCount = 1 + (i < launcherExtra ? 1 : 0);
+      for (let k = 0; k < launcherCount; k++) squad.push('launcher');
+      squads.push(squad);
+    }
+    return squads;
+  }
+
+  /* Пауза между пачками: к поздним волнам и высокой сложности короче. */
+  private defenseSquadGap() {
+    const s = this.settings;
+    const d = this.defense;
+    return Math.max(
+      SQUAD_GAP_MIN,
+      SQUAD_GAP_BASE - d.wave * SQUAD_GAP_WAVE_STEP - s.defenseDifficulty * SQUAD_GAP_DIFF_STEP,
+    );
+  }
+
+  /* Выводит отряд компактным клином по верхнему краю арены. */
+  private spawnDefenseSquad(batch: DefenseEnemyKind[]) {
+    if (batch.length === 0) return;
+    for (const kind of batch) {
+      if (kind === 'warship') this.spawnDefenseEnemy(kind);
+    }
+    const air = batch.filter((kind) => kind !== 'warship');
+    if (air.length === 0) return;
+
+    const droneTotal = air.filter((kind) => kind === 'drone').length;
+    const launcherTotal = air.length - droneTotal;
+    // На узких экранах клин сжимается, чтобы ведомые не упирались в кромку.
+    const fileGap = Math.min(SQUAD_FILE_GAP, Math.max(26, (this.width - 120) / 5));
+    const launcherGap = fileGap * 1.15;
+    const halfSpread = Math.max(
+      ((droneTotal - 1) / 2) * fileGap,
+      ((launcherTotal - 1) / 2) * launcherGap,
+    );
+    const margin = 30 + halfSpread;
+    const anchorX = this.width > margin * 2
+      ? rand(margin, this.width - margin)
+      : this.width / 2;
+    const baseY = -50 - rand(0, 22);
+
+    let di = 0;
+    let li = 0;
+    for (const kind of air) {
+      if (kind === 'drone') {
+        const slot = di - (droneTotal - 1) / 2;
+        this.spawnDefenseEnemy('drone', {
+          x: anchorX + slot * fileGap + rand(-SQUAD_JITTER, SQUAD_JITTER),
+          y: baseY - Math.abs(slot) * SQUAD_RANK_GAP - rand(0, SQUAD_JITTER),
+        });
+        di++;
+      } else {
+        const slot = li - (launcherTotal - 1) / 2;
+        this.spawnDefenseEnemy('launcher', {
+          x: anchorX + slot * launcherGap + rand(-SQUAD_JITTER, SQUAD_JITTER),
+          y: baseY - SQUAD_LAUNCHER_DEPTH
+            - Math.abs(slot) * SQUAD_RANK_GAP * 0.8 - rand(0, SQUAD_JITTER),
+        });
+        li++;
+      }
+    }
+  }
+
+  private spawnDefenseEnemy(kind: DefenseEnemyKind, at?: { x: number; y: number }) {
     const s = this.settings;
     const d = this.defense;
     if (d.enemies.length >= MAX_DEFENSE_ENEMIES_HARD) return;
@@ -1784,12 +2053,14 @@ export class RocketEngine {
       return;
     }
 
-    const x = rand(38, Math.max(42, this.width - 38));
-    const y = -46 - rand(0, 36);
+    const x = at
+      ? clamp(at.x, 24, Math.max(24, this.width - 24))
+      : rand(38, Math.max(42, this.width - 38));
+    const y = at ? at.y : -46 - rand(0, 36);
     const angle = Math.atan2(d.y - 30 - y, d.x - x);
-    const speed = kind === 'drone'
+    const speed = (kind === 'drone'
       ? (92 + diff * 7 + d.wave * 3) * Math.min(1.45, waveK)
-      : 44 + diff * 2.2;
+      : 44 + diff * 2.2) * ENEMY_SPEED_MULT;
     const hp = kind === 'drone'
       ? Math.round(3 + diff * 0.55 + (d.wave - 1) * 0.6)
       : Math.round(12 + diff * 2 + d.wave * 2.1);
@@ -1987,7 +2258,8 @@ export class RocketEngine {
         e.x += e.vx * dt;
         e.y += e.vy * dt;
         e.x = clamp(e.x, 34, Math.max(34, this.width - 34));
-        e.y = clamp(e.y, 46, Math.max(46, d.y - 160));
+        // Верхнюю кромку не прижимаем: отряд входит клином сверху, без телепорта.
+        e.y = clamp(e.y, -180, Math.max(46, d.y - 160));
 
         if (dist < 680 && e.fireCd <= 0) {
           this.spawnDefenseEnemyShot(e, 'missile');
@@ -2169,6 +2441,8 @@ export class RocketEngine {
       if (segRect(shot.px, shot.py, shot.x, shot.y, inflated)) {
         this.damageDefenseCruiser(shot.damage, shot.x, shot.y);
         this.defenseBurst(shot.x, shot.y, 0.3, 5);
+        // Гибель крейсера очищает очередь выстрелов: старый индекс больше не валиден.
+        if (d.over) return;
         d.enemyShots.splice(i, 1);
         continue;
       }
@@ -2885,6 +3159,7 @@ export class RocketEngine {
       d.victory = false;
       this.firing = false;
       d.spawnQueue = [];
+      d.squads = [];
       d.missiles = [];
       d.enemyShots = [];
       d.shells = [];
@@ -3121,6 +3396,652 @@ export class RocketEngine {
     return this.settings.mode === 'chase' ? this.settings.respawnDelay : this.settings.launchDelay;
   }
 
+  /* ---------- Дредноут: симуляция ---------- */
+
+  /* Пересчёт позиции/масштаба корпуса после смены режима или размера окна. */
+  private positionBoss() {
+    const b = this.boss;
+    if (!b) return;
+    b.sc = clamp(Math.min(this.width, this.height) / 820, 0.5, 1.05);
+    const p = bossPatrolPoint(this.width, this.height, this.time, b.level);
+    b.x = p.x;
+    b.y = p.y;
+    b.angle = p.angle;
+  }
+
+  /* Точка береговой платформы игрока: низ кадра по центру. */
+  private bossBasePoint() {
+    return {
+      x: this.width / 2,
+      y: this.height - clamp(this.height * 0.1, 48, 96),
+    };
+  }
+
+  private bossBaseScale() {
+    return clamp(Math.min(this.width, this.height) / 900, 0.55, 1);
+  }
+
+  /* Живое обновление настроек: прочность платформы и перезарядка. */
+  private applyBossSettings(prev: Settings, next: Settings) {
+    const b = this.boss;
+    if (!b) return;
+    if (next.bossBaseHp !== prev.bossBaseHp) {
+      const maxHp = clamp(next.bossBaseHp, BOSS_BASE_HP_MIN, BOSS_BASE_HP_MAX);
+      /* Прибавку к максимуму сразу отдаём платформе — так слайдер «лечит» её. */
+      const bonus = Math.max(0, maxHp - b.baseHpMax);
+      b.baseHpMax = maxHp;
+      b.baseHp = clamp(b.baseHp + bonus, 1, maxHp);
+    }
+    const reload = clamp(next.bossReload, BOSS_RELOAD_MIN, BOSS_RELOAD_MAX);
+    if (reload !== b.reloadMax) {
+      b.reloadMax = reload;
+      b.reload = Math.min(b.reload, reload);
+    }
+  }
+
+  /* Приоритетная цель текущей фазы — используется новой ракетой по умолчанию. */
+  private bossPriorityTarget(): BossModule | null {
+    const b = this.boss;
+    if (!b) return null;
+    return bossPriorityModule(b.modules, b.phase);
+  }
+
+  /* Наведение: модуль под курсором (если по нему можно бить), иначе приоритет фазы. */
+  private bossAimTarget(): BossModule | null {
+    const b = this.boss;
+    if (!b) return null;
+    if (this.cursor.known) {
+      const hovered = bossModuleAtPoint(b, b.modules, this.cursor.x, this.cursor.y, 8);
+      if (hovered && this.bossModuleDamageable(hovered, b.phase)) return hovered;
+    }
+    return this.bossPriorityTarget();
+  }
+
+  /* Что реально принимает урон в текущей фазе: купол → башни → реактор. */
+  private bossModuleDamageable(m: BossModule, phase: BossPhase) {
+    if (m.offline) return false;
+    if (phase === 'shield') return m.kind === 'shield';
+    if (phase === 'turret') return m.kind === 'turret';
+    if (phase === 'core' || phase === 'dying') return m.kind === 'core';
+    return false;
+  }
+
+  /* Ракета платформы: стартует из ячейки и самонаводится на модуль корпуса. */
+  private spawnBossMissile(angle: number, delay = 0) {
+    const b = this.boss;
+    if (!b) return;
+    const base = this.bossBasePoint();
+    const bx = base.x + Math.cos(angle) * 42;
+    const by = base.y - 20 + Math.sin(angle) * 42;
+    const target = this.bossAimTarget();
+    const world = target ? bossModuleWorld(b, target) : null;
+    b.missiles.push({
+      id: this.nextId++,
+      x: bx, y: by, px: bx, py: by,
+      vx: Math.cos(angle) * BOSS_MISSILE_START_SPEED,
+      vy: Math.sin(angle) * BOSS_MISSILE_START_SPEED,
+      angle,
+      speed: BOSS_MISSILE_START_SPEED,
+      targetId: target ? target.id : null,
+      aimX: world ? world.x : this.width / 2,
+      aimY: world ? world.y : this.height * 0.2,
+      /* Отрицательный life — ракета ещё «в трубе», выйдет через |life| секунд. */
+      life: -Math.max(0, delay),
+      trailAcc: 0,
+    });
+    b.shotsFired += 1;
+  }
+
+  /* Главный шаг симуляции рейда: патруль, фазы, зенитки, «ланцеты», снаряды. */
+  private updateBoss(dt: number) {
+    const b = this.boss;
+    if (!b) return;
+    const s = this.settings;
+
+    b.phaseT += dt;
+    b.bannerT += dt;
+    b.flash = Math.max(0, b.flash - dt * 2.4);
+    b.baseFlash = Math.max(0, b.baseFlash - dt * 2.2);
+    b.baseRecoil = Math.max(0, b.baseRecoil - dt * 5);
+    b.shieldHit = Math.max(0, b.shieldHit - dt * 2.6);
+    b.reload = Math.max(0, b.reload - dt);
+    b.turretCd = Math.max(0, b.turretCd - dt);
+    b.lanceCd = Math.max(0, b.lanceCd - dt);
+    const coreTarget = b.phase === 'core' || b.phase === 'dying' ? 1 : 0;
+    b.coreOpen = clamp(b.coreOpen + (coreTarget - b.coreOpen) * Math.min(1, dt * 2.4), 0, 1);
+    for (const m of b.modules) m.flash = Math.max(0, m.flash - dt * 2.6);
+
+    /* Патруль корпуса по синусоиде — позиция пересчитывается каждый кадр. */
+    const patrol = bossPatrolPoint(this.width, this.height, this.time, b.level);
+    b.x = patrol.x;
+    b.y = patrol.y;
+    b.angle = patrol.angle;
+
+    /* Наводка пусковой платформы на курсор. */
+    const base = this.bossBasePoint();
+    const aimX = this.cursor.known ? this.cursor.x : this.width / 2;
+    const aimY = this.cursor.known ? Math.min(this.cursor.y, base.y - 80) : this.height * 0.3;
+    b.aim = turnToward(
+      b.aim,
+      Math.atan2(aimY - (base.y - 20), aimX - base.x),
+      (520 * Math.PI / 180) * dt,
+    );
+
+    if (b.phase === 'dying') {
+      /* Каскад: серия взрывов по корпусу, затем финальный «выхлоп». */
+      b.cascade += dt;
+      if (this.particles.length < MAX_PARTICLES - 30 && Math.random() < dt * 9) {
+        const a = rand(-Math.PI, Math.PI);
+        const r = rand(20, 270) * b.sc;
+        this.explode(b.x + Math.cos(a) * r, b.y + Math.sin(a) * r * 0.32, rand(0.4, 1.1), 0, true);
+      }
+      if (b.cascade >= BOSS_CASCADE_TIME) this.finishBoss();
+      this.updateBossProjectiles(dt);
+      return;
+    }
+    if (b.phase === 'dead') {
+      this.updateBossProjectiles(dt);
+      return;
+    }
+
+    /* Фаза всегда выводится из состояния модулей — единый источник правды. */
+    const nextPhase = bossPhaseFor(b.modules);
+    if (nextPhase !== b.phase) this.enterBossPhase(nextPhase);
+
+    const difficulty = clamp(s.bossDifficulty, 1, 5);
+    const fireMult = bossLevelFireMult(b.level) * (0.8 + 0.2 * difficulty);
+
+    /* Зенитки: стволы ведут ближайшую ракету, огонь — по таймеру. */
+    const turrets = b.modules.filter((m) => m.kind === 'turret' && !m.offline);
+    if (turrets.length > 0) {
+      for (const turret of turrets) {
+        const mount = bossModuleWorld(b, turret);
+        const target = this.nearestBossMissile(mount.x, mount.y, BOSS_TURRET_RANGE);
+        const want = target
+          ? Math.atan2(target.y - mount.y, target.x - mount.x)
+          : Math.atan2(base.y - mount.y, base.x - mount.x);
+        turret.aim = turnToward(turret.aim, want, (BOSS_TURRET_TURN * Math.PI / 180) * dt);
+      }
+      if (b.turretCd <= 0) {
+        b.turretCd = clamp(
+          (BOSS_TURRET_INTERVAL / Math.max(0.35, fireMult)) * (b.phase === 'core' ? 0.7 : 1),
+          0.4, 2.4,
+        );
+        for (const turret of turrets) this.fireBossFlak(turret);
+      }
+    }
+
+    /* «Ланцеты» по платформе: со второй фазы, в фазе реактора — чаще. */
+    if ((b.phase === 'turret' || b.phase === 'core') && b.baseHp > 0 && b.lanceCd <= 0) {
+      b.lanceCd = clamp(
+        (BOSS_LANCE_INTERVAL / Math.max(0.4, fireMult)) * (b.phase === 'core' ? 0.65 : 1),
+        1.6, 6,
+      );
+      this.fireBossLance();
+    }
+
+    this.updateBossProjectiles(dt);
+  }
+
+  /* Полёт ракет и выстрелов дредноута, попадания и сбития. */
+  private updateBossProjectiles(dt: number) {
+    const b = this.boss;
+    if (!b) return;
+    const base = this.bossBasePoint();
+
+    for (let i = b.missiles.length - 1; i >= 0; i--) {
+      const m = b.missiles[i];
+      m.px = m.x;
+      m.py = m.y;
+      if (m.life < 0) {
+        m.life = Math.min(0, m.life + dt);
+        continue;
+      }
+      m.life += dt;
+
+      /* Перецеливаемся на живой модуль, если прежний уже уничтожен. */
+      const stored = bossModuleById(b.modules, m.targetId);
+      const live = stored && !stored.offline ? stored : this.bossPriorityTarget();
+      if (live) {
+        m.targetId = live.id;
+        const world = bossModuleWorld(b, live);
+        m.aimX = world.x;
+        m.aimY = world.y;
+      }
+
+      const want = Math.atan2(m.aimY - m.y, m.aimX - m.x);
+      m.angle = turnToward(m.angle, want, (BOSS_MISSILE_TURN * Math.PI / 180) * dt);
+      m.speed = Math.min(BOSS_MISSILE_SPEED, m.speed + BOSS_MISSILE_SPEED * dt);
+      m.vx = Math.cos(m.angle) * m.speed;
+      m.vy = Math.sin(m.angle) * m.speed;
+      m.x += m.vx * dt;
+      m.y += m.vy * dt;
+      m.trailAcc = this.emitExhaust(
+        m.x, m.y, m.px, m.py, m.angle, BOSS_MISSILE_SCALE, dt, m.trailAcc, false,
+      );
+
+      const hit = this.bossHitModule(m.px, m.py, m.x, m.y);
+      if (hit) {
+        this.bossImpact(m.x, m.y, hit);
+        b.missiles.splice(i, 1);
+        continue;
+      }
+      const offscreen = m.x < -60 || m.x > this.width + 60 || m.y < -80 || m.y > this.height + 80;
+      if (m.life >= BOSS_MISSILE_LIFE || offscreen) {
+        this.puff(m.x, m.y, 2);
+        b.missiles.splice(i, 1);
+      }
+    }
+
+    for (let i = b.shots.length - 1; i >= 0; i--) {
+      const sh = b.shots[i];
+      sh.px = sh.x;
+      sh.py = sh.y;
+      sh.life -= dt;
+
+      if (sh.kind === 'flak') {
+        /* Флак подруливает к цели: сперва к назначенной ракете, затем к любой. */
+        const target = b.missiles.find((m) => m.id === sh.targetMissileId) ?? b.missiles[0];
+        if (target && target.life >= 0) {
+          const want = Math.atan2(target.y - sh.y, target.x - sh.x);
+          sh.angle = turnToward(sh.angle, want, (260 * Math.PI / 180) * dt);
+          sh.vx = Math.cos(sh.angle) * sh.speed;
+          sh.vy = Math.sin(sh.angle) * sh.speed;
+        }
+        sh.x += sh.vx * dt;
+        sh.y += sh.vy * dt;
+        sh.trailAcc += dt;
+
+        let downed = false;
+        for (let j = b.missiles.length - 1; j >= 0; j--) {
+          const m = b.missiles[j];
+          if (m.life < 0) continue;
+          if (segCircle(sh.px - m.x, sh.py - m.y, sh.x - m.x, sh.y - m.y, sh.radius + 6)) {
+            this.puff(m.x, m.y, 4);
+            this.audio.blip(240);
+            b.missiles.splice(j, 1);
+            downed = true;
+            break;
+          }
+        }
+        if (downed || sh.life <= 0 || sh.y < -60 || sh.x < -60 || sh.x > this.width + 60) {
+          b.shots.splice(i, 1);
+        }
+        continue;
+      }
+
+      /* «Ланцет» летит к платформе и снимает её прочность. */
+      sh.x += sh.vx * dt;
+      sh.y += sh.vy * dt;
+      sh.trailAcc += dt;
+      const reached = Math.hypot(sh.x - base.x, sh.y - (base.y - 14)) < BOSS_LANCE_RADIUS + 28;
+      if (reached) {
+        this.damageBossBase(sh.damage);
+        b.shots.splice(i, 1);
+        continue;
+      }
+      if (sh.life <= 0 || sh.y > this.height + 80 || sh.x < -80 || sh.x > this.width + 80) {
+        b.shots.splice(i, 1);
+      }
+    }
+  }
+
+  /* Модуль, в который попала ракета на отрезке пути (обломки пропускаем). */
+  private bossHitModule(px: number, py: number, x: number, y: number): BossModule | null {
+    const b = this.boss;
+    if (!b) return null;
+    for (const m of b.modules) {
+      if (m.offline) continue;
+      const world = bossModuleWorld(b, m);
+      if (segCircle(px - world.x, py - world.y, x - world.x, y - world.y, world.radius + 4)) return m;
+    }
+    return null;
+  }
+
+  private nearestBossMissile(x: number, y: number, range: number): BossMissile | null {
+    const b = this.boss;
+    if (!b) return null;
+    let best: BossMissile | null = null;
+    let bestD = Math.max(1, range);
+    for (const m of b.missiles) {
+      if (m.life < 0) continue;
+      const d = Math.hypot(m.x - x, m.y - y);
+      if (d < bestD) {
+        bestD = d;
+        best = m;
+      }
+    }
+    return best;
+  }
+
+  /* Попадание ракеты: купол гасит удар, корпус держит, модуль получает урон. */
+  private bossImpact(x: number, y: number, hit: BossModule) {
+    const b = this.boss;
+    if (!b) return;
+    if (this.particles.length < MAX_PARTICLES - 12) this.puff(x, y, 3);
+
+    if (b.phase === 'shield') {
+      const generator = bossAbsorb(b, b.modules, x, y);
+      b.shieldHitX = x;
+      b.shieldHitY = y;
+      if (generator) {
+        b.shieldHit = 1;
+        b.flash = Math.min(1, b.flash + 0.25);
+        this.audio.shieldHit();
+        this.damageBossModule(generator, BOSS_MISSILE_DAMAGE * BOSS_SHIELD_ABSORB);
+        return;
+      }
+    }
+
+    if (!this.bossModuleDamageable(hit, b.phase)) {
+      /* Броня держит: искры и глухой рикошет, урона нет. */
+      b.flash = Math.min(1, b.flash + 0.3);
+      this.audio.blip(300);
+      return;
+    }
+    this.damageBossModule(hit, BOSS_MISSILE_DAMAGE);
+  }
+
+  private damageBossModule(module: BossModule, amount: number) {
+    const b = this.boss;
+    if (!b) return;
+    const result = damageBossModule(module, amount);
+    if (result === 'damaged') {
+      this.audio.blip(420);
+      return;
+    }
+    if (result !== 'destroyed') return;
+
+    const world = bossModuleWorld(b, module);
+    this.explode(world.x, world.y, 1.3, 4, true);
+    b.score += BOSS_MODULE_SCORE * b.level;
+    b.kills += 1;
+
+    if (module.kind === 'core') {
+      /* Реактор снесён — запускаем каскадную детонацию. */
+      b.phase = 'dying';
+      b.phaseT = 0;
+      b.cascade = 0;
+      this.enterBossBanner('dying');
+      this.audio.shieldDown();
+      this.onToast({ text: 'Реактор разрушен: каскадная детонация!' });
+      return;
+    }
+
+    const nextPhase = bossPhaseFor(b.modules);
+    if (nextPhase !== b.phase) this.enterBossPhase(nextPhase);
+  }
+
+  private enterBossPhase(phase: BossPhase) {
+    const b = this.boss;
+    if (!b) return;
+    b.phase = phase;
+    b.phaseT = 0;
+    this.enterBossBanner(phase);
+    if (phase === 'turret') {
+      this.audio.shieldDown();
+      this.shake = Math.max(this.shake, 16);
+      this.onToast({ text: 'Купол пал: подавите зенитные башни' });
+    } else if (phase === 'core') {
+      this.audio.lock();
+      this.shake = Math.max(this.shake, 12);
+      this.onToast({ text: 'Реактор открыт: бейте в центр корпуса' });
+    }
+  }
+
+  /* Баннер события рейда: текст берём из bossSystems, чтобы не дублировать. */
+  private enterBossBanner(phase: BossPhase | 'victory' | 'defeat') {
+    const b = this.boss;
+    if (!b) return;
+    const text = bossBannerFor(phase, b.level);
+    b.banner = text.title;
+    b.bannerSub = text.sub;
+    b.bannerT = 0;
+  }
+
+  private finishBoss() {
+    const b = this.boss;
+    if (!b || b.phase === 'dead') return;
+    b.phase = 'dead';
+    b.over = true;
+    b.victory = true;
+    b.score += BOSS_KILL_SCORE * b.level;
+    this.enterBossBanner('victory');
+    this.explode(b.x, b.y, 3, 30, true);
+    this.audio.coreBurst();
+    this.onToast({
+      text: `Дредноут уровня ${b.level} уничтожен`,
+      actionLabel: 'Следующий',
+      action: () => this.nextBossLevel(),
+    });
+  }
+
+  /* «Ланцет» попал в платформу: просадка HP и поражение при нуле. */
+  private damageBossBase(amount: number) {
+    const b = this.boss;
+    if (!b || b.over) return;
+    const dmg = Number.isFinite(amount) ? Math.max(0, amount) : 0;
+    if (dmg <= 0) return;
+
+    b.baseHp = Math.max(0, b.baseHp - dmg);
+    b.baseFlash = 1;
+    this.shake = Math.max(this.shake, 18);
+    this.audio.boom(1.1);
+    const base = this.bossBasePoint();
+    if (this.particles.length < MAX_PARTICLES - 20) this.puff(base.x, base.y - 10, 6);
+    if (b.baseHp > 0) return;
+
+    b.over = true;
+    b.victory = false;
+    b.phase = 'dead';
+    this.enterBossBanner('defeat');
+    this.explode(base.x, base.y - 10, 2.4, 40, true);
+    this.audio.coreBurst();
+    this.onToast({
+      text: 'Платформа уничтожена. Нажмите «Новый рейд»',
+      actionLabel: 'Новый рейд',
+      action: () => this.restartBoss(),
+    });
+  }
+
+  /* Зенитный выстрел башни: ведёт ракету с опережением и сбивает её. */
+  private fireBossFlak(turret: BossModule) {
+    const b = this.boss;
+    if (!b || b.shots.length >= MAX_BOSS_SHOTS_HARD) return;
+    const mount = bossModuleWorld(b, turret);
+    const target = this.nearestBossMissile(mount.x, mount.y, BOSS_TURRET_RANGE);
+    if (!target) return;
+
+    const lead = leadPoint(mount.x, mount.y, target.x, target.y, target.vx, target.vy, BOSS_FLAK_SPEED);
+    const angle = Math.atan2(lead.y - mount.y, lead.x - mount.x) +
+      rand(-BOSS_TURRET_SPREAD, BOSS_TURRET_SPREAD);
+    turret.flash = 1;
+    b.shots.push({
+      id: this.nextId++,
+      kind: 'flak',
+      x: mount.x, y: mount.y,
+      px: mount.x, py: mount.y,
+      vx: Math.cos(angle) * BOSS_FLAK_SPEED,
+      vy: Math.sin(angle) * BOSS_FLAK_SPEED,
+      angle,
+      speed: BOSS_FLAK_SPEED,
+      life: BOSS_FLAK_LIFE,
+      damage: 0,
+      radius: BOSS_FLAK_RADIUS,
+      targetMissileId: target.id,
+      trailAcc: 0,
+    });
+    this.audio.ciws();
+  }
+
+  /* Тяжёлый «ланцет» по платформе: выпускается с уцелевшего крепления. */
+  private fireBossLance() {
+    const b = this.boss;
+    if (!b || b.shots.length >= MAX_BOSS_SHOTS_HARD) return;
+    const base = this.bossBasePoint();
+    const mounts = b.modules.filter((m) => !m.offline && m.kind !== 'core');
+    const from = mounts.length > 0
+      ? bossModuleWorld(b, mounts[Math.floor(Math.random() * mounts.length)])
+      : { x: b.x, y: b.y, radius: 0 };
+    const difficulty = clamp(this.settings.bossDifficulty, 1, 5);
+    const damage = BOSS_LANCE_DAMAGE * (0.8 + 0.12 * difficulty) * (b.phase === 'core' ? 1.25 : 1);
+    const angle = Math.atan2(base.y - 14 - from.y, base.x - from.x);
+
+    b.shots.push({
+      id: this.nextId++,
+      kind: 'lance',
+      x: from.x, y: from.y,
+      px: from.x, py: from.y,
+      vx: Math.cos(angle) * BOSS_LANCE_SPEED,
+      vy: Math.sin(angle) * BOSS_LANCE_SPEED,
+      angle,
+      speed: BOSS_LANCE_SPEED,
+      life: BOSS_LANCE_LIFE,
+      damage,
+      radius: BOSS_LANCE_RADIUS,
+      targetMissileId: null,
+      trailAcc: 0,
+    });
+    this.audio.lock();
+  }
+
+  /* ---------- Дредноут: отрисовка ---------- */
+
+  /* Фон рейда: планета с кольцом, пыль и линия горизонта платформы. */
+  private drawBossBackdrop(t: Theme) {
+    const ctx = this.ctx;
+    const w = this.width;
+    const h = this.height;
+
+    const px = w * 0.78;
+    const py = h * 0.26;
+    const pr = Math.min(w, h) * 0.28;
+
+    const halo = ctx.createRadialGradient(px, py, pr * 0.4, px, py, pr * 2.2);
+    halo.addColorStop(0, `${t.nebula[0]}55`);
+    halo.addColorStop(0.5, `${t.nebula[1]}22`);
+    halo.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(px - pr * 2.3, py - pr * 2.3, pr * 4.6, pr * 4.6);
+
+    const body = ctx.createRadialGradient(px - pr * 0.35, py - pr * 0.35, pr * 0.18, px, py, pr);
+    body.addColorStop(0, `${t.nebula[0]}aa`);
+    body.addColorStop(0.68, `${t.bgTop}ee`);
+    body.addColorStop(1, `${t.bgBottom}ff`);
+    ctx.fillStyle = body;
+    ctx.beginPath();
+    ctx.arc(px, py, pr, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(-0.35);
+    ctx.strokeStyle = `${t.accent}44`;
+    ctx.lineWidth = Math.max(2, pr * 0.05);
+    for (const k of [1.5, 1.74]) {
+      ctx.beginPath();
+      ctx.ellipse(0, 0, pr * k, pr * k * 0.24, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    /* Горизонт: тёмная полоса под платформой, чтобы она «стояла» на грунте. */
+    const horizon = this.bossBasePoint().y + 34;
+    const ground = ctx.createLinearGradient(0, horizon - 30, 0, h);
+    ground.addColorStop(0, `${t.bgTop}00`);
+    ground.addColorStop(1, `${t.bgBottom}ff`);
+    ctx.fillStyle = ground;
+    ctx.fillRect(0, horizon - 30, w, h - horizon + 30);
+    ctx.strokeStyle = `${t.accent}33`;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(0, horizon);
+    ctx.lineTo(w, horizon);
+    ctx.stroke();
+  }
+
+  /* Сцена рейда: платформа, корпус, ракеты, выстрелы босса и служебный HUD. */
+  private drawBossScene(t: Theme) {
+    const b = this.boss;
+    if (!b) return;
+    const ctx = this.ctx;
+    const base = this.bossBasePoint();
+
+    drawBossBase(ctx, t, {
+      time: this.time,
+      x: base.x, y: base.y,
+      sc: this.bossBaseScale(),
+      hp: b.baseHp, hpMax: b.baseHpMax,
+      reloadPct: b.reloadMax > 0 ? clamp(1 - b.reload / b.reloadMax, 0, 1) : 1,
+      flash: b.baseFlash,
+      aim: b.aim,
+      recoil: b.baseRecoil,
+    });
+
+    drawBoss(ctx, t, {
+      time: this.time,
+      cx: b.x, cy: b.y,
+      sc: b.sc,
+      angle: b.angle,
+      level: b.level,
+      phase: b.phase,
+      flash: b.flash,
+      coreOpen: b.coreOpen,
+      shieldStrength: bossShieldStrength(b.modules),
+      shieldHit: b.shieldHit,
+      shieldHitX: b.shieldHitX,
+      shieldHitY: b.shieldHitY,
+      dying: clamp(b.cascade / BOSS_CASCADE_TIME, 0, 1),
+      modules: b.modules,
+    });
+
+    /* Ракеты платформы рисуются той же моделью, что и в «Тире». */
+    for (const m of b.missiles) {
+      ctx.save();
+      ctx.translate(m.x, m.y);
+      ctx.rotate(m.angle);
+      ctx.scale(BOSS_MISSILE_SCALE, BOSS_MISSILE_SCALE);
+      this.drawMissileVisual(t, {
+        powered: true,
+        wreck: false,
+        range: true,
+        id: m.id,
+        glow: this.settings.glow,
+      });
+      ctx.restore();
+    }
+
+    drawBossShots(ctx, t, b.shots, this.time);
+
+    const hull = bossHullHp(b.modules);
+    drawBossStatus(ctx, t, {
+      time: this.time,
+      width: this.width,
+      hpPct: hull.maxHp > 0 ? hull.hp / hull.maxHp : 0,
+      shieldPct: bossShieldStrength(b.modules),
+      phase: b.phase,
+      level: b.level,
+      modules: b.modules,
+    });
+
+    /* Баннер события гаснет за 4 секунды после смены фазы. */
+    if (b.bannerT < 4) {
+      drawBossBanner(ctx, t, {
+        width: this.width,
+        alpha: clamp(4 - b.bannerT, 0, 1),
+        title: b.banner,
+        sub: b.bannerSub,
+      });
+    }
+
+    if (b.over) {
+      ctx.save();
+      ctx.fillStyle = b.victory ? 'rgba(4, 12, 20, 0.26)' : 'rgba(30, 4, 8, 0.42)';
+      ctx.fillRect(0, 0, this.width, this.height);
+      ctx.restore();
+    }
+  }
+
   private applyMode(mode: Mode) {
     this.rockets = [];
     this.spawnTimer = 0.25;
@@ -3177,6 +4098,18 @@ export class RocketEngine {
       }
       this.resetDefense(false);
     }
+
+    if (mode === 'boss') {
+      if (!this.cursor.known) {
+        this.cursor.x = this.width * 0.5;
+        this.cursor.y = this.height * 0.34;
+      }
+      this.resetBoss(false);
+    } else if (this.boss) {
+      // Вне рейда дредноут не должен «доживать» в памяти сцены.
+      this.boss.missiles = [];
+      this.boss.shots = [];
+    }
   }
 
   private resize() {
@@ -3207,6 +4140,7 @@ export class RocketEngine {
         target.cy = clamp(target.cy, 80, Math.max(80, water - target.orbitR - 20));
       }
     }
+    if (this.settings.mode === 'boss') this.positionBoss();
     this.buildBackground();
   }
 
@@ -3659,6 +4593,7 @@ export class RocketEngine {
     // «Тир / ПВО» живёт отдельной симуляцией и не трогает ракеты/объекты.
     if (s.mode === 'range') this.updateRange(dt);
     if (s.mode === 'defense') this.updateDefense(dt);
+    if (s.mode === 'boss') this.updateBoss(dt);
 
     if (fighterActive && this.fighter) {
       const f = this.fighter;
@@ -3953,6 +4888,8 @@ export class RocketEngine {
         } else { wrecks++; }
       }
       const moduleState = moduleReadout(this.defense.modules);
+      const bossModules = this.boss ? bossModuleReadout(this.boss.modules) : [];
+      const bossHull = this.boss ? bossHullHp(this.boss.modules) : { hp: 0, maxHp: 1 };
       this.onHud({
         targets: this.objects.length,
         flying,
@@ -3965,7 +4902,9 @@ export class RocketEngine {
         fighterLoaded: this.fighter
           ? this.fighter.hardpoints.filter((h) => h.loaded).length : 0,
         fighterTotal: this.fighter ? this.fighter.hardpoints.length : 0,
-        score: Math.round(this.rangeScore),
+        score: s.mode === 'boss'
+          ? Math.round(this.boss?.score ?? 0)
+          : Math.round(this.rangeScore),
         accuracy: this.rangeShots > 0
           ? clamp(Math.round((this.rangeHits / this.rangeShots) * 1000) / 10, 0, 100)
           : 0,
@@ -4002,6 +4941,22 @@ export class RocketEngine {
         defenseEscortLabels: this.defense.escorts.map((es) => es.label),
         defenseEscortsAlive: this.defense.escorts.map((es) => es.alive),
         defenseEngineStall: Math.max(0, this.defense.engineStall),
+        bossHp: bossHull.hp,
+        bossHpMax: Math.max(1, bossHull.maxHp),
+        bossPhase: this.boss?.phase ?? 'shield',
+        bossModules: bossModules.map((m) => m.hp),
+        bossModuleLabels: bossModules.map((m) => m.label),
+        bossModulesOffline: bossModules.map((m) => m.offline),
+        bossOver: this.boss?.over ?? false,
+        bossVictory: this.boss?.victory ?? false,
+        bossLevel: this.boss?.level ?? 1,
+        bossBaseHp: this.boss?.baseHp ?? 0,
+        bossBaseHpMax: Math.max(1, this.boss?.baseHpMax ?? 1),
+        bossReloadPct: this.boss && this.boss.reloadMax > 0
+          ? clamp(1 - this.boss.reload / this.boss.reloadMax, 0, 1)
+          : 1,
+        bossIncoming: (this.boss?.missiles.length ?? 0) + (this.boss?.shots.length ?? 0),
+        bossShieldPct: this.boss ? bossShieldStrength(this.boss.modules) : 0,
       });
     }
   }
@@ -5520,6 +6475,8 @@ export class RocketEngine {
         const route = defenseRouteFor(w, h);
         const waterY = clamp(h * 0.2, 96, Math.max(96, route.y - 200));
         drawDefenseSea(ctx, this.time, w, h, waterY);
+      } else if (s.mode === 'boss') {
+        this.drawBossBackdrop(t);
       }
 
       if (s.guide && s.mode !== 'range') this.drawGuides(t);
@@ -5529,6 +6486,9 @@ export class RocketEngine {
         if (s.reticle) this.drawReticle(t);
       } else if (s.mode === 'defense') {
         this.drawDefenseScene(t);
+      } else if (s.mode === 'boss') {
+        this.drawBossScene(t);
+        if (s.reticle) this.drawReticle(t);
       } else if (s.mode === 'build') {
         for (const o of this.objects) this.drawObject(o, t);
         this.drawGhost(t);
@@ -5547,7 +6507,7 @@ export class RocketEngine {
         this.drawRangeProjectiles(t);
       } else if (s.mode === 'defense') {
         this.drawDefenseProjectiles(t);
-      } else {
+      } else if (s.mode !== 'boss') {
         for (const r of this.rockets) this.drawRocket(r, s, t);
       }
       this.drawBooms(t);

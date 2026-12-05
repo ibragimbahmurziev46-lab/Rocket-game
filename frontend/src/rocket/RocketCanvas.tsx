@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  DEFAULTS, MODE_LABEL, RANGE_SALVO_MAX, THEMES, rand,
+  DEFAULTS, MODE_LABEL, RANGE_SALVO_MAX, THEMES, isOfflineOnlyMode, rand,
   type Mode, type PlaceTool, type RangePath, type Settings, type ThemeKey,
 } from './config';
 import { RocketEngine, type HudState, type ToastRequest } from './engine';
 import { CASSETTE_SALVO_ROCKETS } from '../modules_engine/defenseTuning';
+import {
+  BOSS_BASE_HP_MAX, BOSS_BASE_HP_MIN, BOSS_RELOAD_MAX, BOSS_RELOAD_MIN,
+} from '../boss_engine/bossTuning';
+import { BOSS_PHASE_LABEL } from '../boss_engine/bossSystems';
 import './RocketCanvas.css';
 
 type SegmentOption<T extends string> = {
@@ -18,6 +22,15 @@ const MODE_OPTIONS: SegmentOption<Mode>[] = [
   { value: 'build', label: '🧱 Полигон', title: 'Полигон: цели и постройки' },
   { value: 'range', label: '🛡️ Тир', title: 'Тир ПВО' },
   { value: 'defense', label: '⚓ Защита', title: 'Оборона крейсера: отбивайте волны дронов' },
+  { value: 'boss', label: '☠ Дредноут', title: 'Рейд на дредноут: щит → башни → реактор (только офлайн)' },
+];
+
+/* Быстрые пресеты залпа платформы: от одиночной пары до полного пакета. */
+const BOSS_SALVO_PRESETS: SegmentOption<string>[] = [
+  { value: '1', label: '1', title: 'Один пуск' },
+  { value: '2', label: '2', title: 'Пара' },
+  { value: '4', label: '4', title: 'Половина пакета' },
+  { value: '6', label: '6', title: 'Полный веер: 6 ракет' },
 ];
 
 const RANGE_PATH_OPTIONS: SegmentOption<RangePath>[] = [
@@ -130,7 +143,7 @@ function PanelCard(props: {
   );
 }
 
-export const RocketCanvas: React.FC = () => {
+export const RocketCanvas: React.FC<{ networkSession?: boolean }> = ({ networkSession = false }) => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<RocketEngine | null>(null);
@@ -149,6 +162,11 @@ export const RocketCanvas: React.FC = () => {
     defenseSalvoQueue: 0,
     defenseEscorts: [], defenseEscortsMax: [], defenseEscortLabels: [], defenseEscortsAlive: [],
     defenseEngineStall: 0,
+    bossHp: 0, bossHpMax: 1, bossPhase: 'shield',
+    bossModules: [], bossModuleLabels: [], bossModulesOffline: [],
+    bossOver: false, bossVictory: false, bossLevel: 1,
+    bossBaseHp: 0, bossBaseHpMax: 1, bossReloadPct: 1,
+    bossIncoming: 0, bossShieldPct: 0,
   });
   const [toast, setToast] = useState<ToastRequest | null>(null);
   const [failed, setFailed] = useState(false);
@@ -194,9 +212,24 @@ export const RocketCanvas: React.FC = () => {
 
   const switchMode = useCallback((mode: Mode) => {
     if (settingsRef.current.mode === mode) return;
+    if (engineRef.current && !engineRef.current.canEnterMode(mode)) {
+      setToast({ text: 'Дредноут доступен только в офлайн-рейде: сетевая сессия активна' });
+      return;
+    }
     setSettings((s) => ({ ...s, mode }));
     setToast({ text: `Режим: ${MODE_LABEL[mode]}` });
   }, []);
+
+  /* Сетевой сеанс извне: движок закрывает офлайн-режимы, UI уводит из них. */
+  useEffect(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setNetworkSession(networkSession);
+    if (networkSession && isOfflineOnlyMode(settingsRef.current.mode)) {
+      setSettings((s) => ({ ...s, mode: 'chase' }));
+      setToast({ text: 'Дредноут доступен только в офлайне: включена «Погоня»' });
+    }
+  }, [networkSession]);
 
   const selectTool = useCallback((tool: PlaceTool) => {
     setSettings((s) => ({ ...s, tool, mode: 'build' }));
@@ -226,16 +259,18 @@ export const RocketCanvas: React.FC = () => {
       if (k === '1') {
         if (mode === 'range') patch({ rangeWeapon: 'flak' });
         else if (mode === 'defense') engineRef.current?.fireDefenseCassette();
+        else if (mode === 'boss') engineRef.current?.launchBossMissile();
         else selectTool('target');
       } else if (k === '2') {
         if (mode === 'range') patch({ rangeWeapon: 'missile' });
         else if (mode === 'defense') engineRef.current?.fireDefenseHeavy();
+        else if (mode === 'boss') engineRef.current?.launchBossSalvo();
         else selectTool('wall');
       } else if (k === '3') {
         if (mode === 'build') selectTool('erase');
-        else if (mode !== 'defense') switchMode('range');
+        else if (mode !== 'defense' && mode !== 'boss') switchMode('range');
       } else if (k === 'x') {
-        const order: Mode[] = ['chase', 'build', 'range', 'defense'];
+        const order: Mode[] = ['chase', 'build', 'range', 'defense', 'boss'];
         switchMode(order[(order.indexOf(mode) + 1) % order.length]);
       } else if (k === 'q' && mode === 'range') {
         patch({ rangeWeapon: settingsRef.current.rangeWeapon === 'flak' ? 'missile' : 'flak' });
@@ -330,6 +365,7 @@ export const RocketCanvas: React.FC = () => {
   const isChase = settings.mode === 'chase';
   const isRange = settings.mode === 'range';
   const isDefense = settings.mode === 'defense';
+  const isBoss = settings.mode === 'boss';
   const isFighter = settings.mode === 'build' && settings.fighterEnabled;
   const cssVars = {
     '--accent': theme.accent,
@@ -349,19 +385,25 @@ export const RocketCanvas: React.FC = () => {
     engineRef.current?.unlockAudio();
     if (isRange) engineRef.current?.fireRangePrimary();
     else if (isDefense) engineRef.current?.fireDefenseCassette();
+    else if (isBoss) engineRef.current?.launchBossSalvo();
     else if (isFighter) engineRef.current?.fireSalvo();
     else engineRef.current?.launch();
   };
 
-  const clearLabel = isDefense ? '↺ Заново' : isRange ? '↺ Рестарт' : isChase ? '🧹 Обломки' : '🧹 Очистка';
-  const clearTitle = isDefense
+  const clearLabel = isBoss
+    ? '↺ Новый рейд'
+    : isDefense ? '↺ Заново' : isRange ? '↺ Рестарт' : isChase ? '🧹 Обломки' : '🧹 Очистка';
+  const clearTitle = isBoss
+    ? 'Новый рейд: первый уровень, полный корпус дредноута'
+    : isDefense
     ? 'Начать оборону заново: полный корпус, первая волна'
     : isRange
     ? 'Сбросить счёт и заново расставить цели'
     : isChase ? 'Убрать обломки' : 'Очистить сцену';
 
   const clearAction = () => {
-    if (isDefense) engineRef.current?.restartDefense();
+    if (isBoss) engineRef.current?.restartBoss();
+    else if (isDefense) engineRef.current?.restartDefense();
     else engineRef.current?.clearScene();
   };
 
@@ -379,7 +421,21 @@ export const RocketCanvas: React.FC = () => {
   const engineStall = Math.max(0, hud.defenseEngineStall ?? 0);
   const engineStalling = engineStall > 0;
 
-  const stats = isDefense
+  const bossHpPct = Math.max(0, Math.min(1, hud.bossHp / Math.max(1, hud.bossHpMax)));
+  const bossShieldPct = Math.max(0, Math.min(1, hud.bossShieldPct));
+  const bossBasePct = Math.max(0, Math.min(1, hud.bossBaseHp / Math.max(1, hud.bossBaseHpMax)));
+  const bossReloadPct = Math.max(0, Math.min(1, hud.bossReloadPct));
+  const bossOnline = hud.bossModuleLabels
+    .reduce((sum, _, i) => sum + (hud.bossModulesOffline[i] ? 0 : 1), 0);
+  const bossPhaseLabel = BOSS_PHASE_LABEL[hud.bossPhase] ?? 'ЩИТ';
+
+  const stats = isBoss
+    ? [
+        { value: `${Math.round(bossHpPct * 100)}%`, label: 'корпус' },
+        { value: `${Math.round(bossShieldPct * 100)}%`, label: 'щит' },
+        { value: String(hud.score), label: 'очков' },
+      ]
+    : isDefense
     ? [
         { value: `${Math.round(defenseHpPct * 100)}%`, label: 'корпус' },
         { value: `${Math.round(routePct * 100)}%`, label: 'маршрут' },
@@ -454,8 +510,12 @@ export const RocketCanvas: React.FC = () => {
           >
             HUD <kbd>H</kbd>
           </button>
-          <span className={`rc-chip ${!isChase && !isRange && !isDefense && hud.targets === 0 ? 'rc-chip--empty' : ''}`}>
-            {isDefense
+          <span className={`rc-chip ${!isChase && !isRange && !isDefense && !isBoss && hud.targets === 0 ? 'rc-chip--empty' : ''}`}>
+            {isBoss
+              ? hud.bossOver
+                ? hud.bossVictory ? 'ДРЕДНОУТ УНИЧТОЖЕН' : 'ПЛАТФОРМА ПОТЕРЯНА'
+                : `УР. ${hud.bossLevel} · ${bossPhaseLabel} · КОРПУС ${Math.round(bossHpPct * 100)}%`
+              : isDefense
               ? hud.defenseOver
                 ? hud.defenseVictory ? 'КОНВОЙ ПРОШЁЛ' : 'КРЕЙСЕР ПОТЕРЯН'
                 : engineStalling
@@ -494,7 +554,12 @@ export const RocketCanvas: React.FC = () => {
           </div>
 
           <div className="rc-substat">
-            {isDefense ? (
+            {isBoss ? (
+              <>
+                <span>Модули: <b>{bossOnline}/{hud.bossModuleLabels.length || 5}</b></span>
+                <span>В воздухе: <b>{hud.bossIncoming}</b></span>
+              </>
+            ) : isDefense ? (
               <>
                 <span>Врагов: <b>{hud.defenseEnemies}</b></span>
                 <span className={engineStalling ? 'rc-warn-text' : ''}>
@@ -661,6 +726,83 @@ export const RocketCanvas: React.FC = () => {
             </>
           )}
 
+          {isBoss && (
+            <>
+              <div className="rc-fuel">
+                <div className="rc-fuel-head">
+                  <span>Корпус дредноута</span>
+                  <b>{Math.round(hud.bossHp)} / {Math.round(hud.bossHpMax)}</b>
+                </div>
+                <div className="rc-fuel-bar">
+                  <div
+                    className={`rc-fuel-fill ${bossHpPct < 0.3 ? 'low' : bossHpPct < 0.6 ? 'mid' : ''}`}
+                    style={{ width: `${Math.round(bossHpPct * 100)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="rc-fuel">
+                <div className="rc-fuel-head">
+                  <span>Купол щита</span>
+                  <b>{bossShieldPct > 0 ? `${Math.round(bossShieldPct * 100)}%` : 'ПАЛ'}</b>
+                </div>
+                <div className="rc-fuel-bar">
+                  <div
+                    className={`rc-fuel-fill ${bossShieldPct < 0.34 ? 'low' : 'mid'}`}
+                    style={{ width: `${Math.round(bossShieldPct * 100)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="rc-fuel">
+                <div className="rc-fuel-head">
+                  <span>Платформа</span>
+                  <b>{Math.round(hud.bossBaseHp)} / {Math.round(hud.bossBaseHpMax)}</b>
+                </div>
+                <div className="rc-fuel-bar">
+                  <div
+                    className={`rc-fuel-fill ${bossBasePct < 0.3 ? 'low' : bossBasePct < 0.6 ? 'mid' : ''}`}
+                    style={{ width: `${Math.round(bossBasePct * 100)}%` }}
+                  />
+                </div>
+              </div>
+
+              <div className="rc-fuel">
+                <div className="rc-fuel-head">
+                  <span>Перезарядка платформы</span>
+                  <b>{bossReloadPct >= 1 ? 'ГОТОВ' : `${Math.round(bossReloadPct * 100)}%`}</b>
+                </div>
+                <div className="rc-fuel-bar">
+                  <div
+                    className={`rc-fuel-fill ${bossReloadPct < 0.35 ? 'low' : bossReloadPct < 0.75 ? 'mid' : ''}`}
+                    style={{ width: `${Math.round(bossReloadPct * 100)}%` }}
+                  />
+                </div>
+              </div>
+
+              {hud.bossModuleLabels.length > 0 && (
+                <div className="rc-defense-modules">
+                  {hud.bossModuleLabels.map((label, i) => {
+                    const offline = hud.bossModulesOffline[i] ?? false;
+                    const pct = Math.max(0, Math.min(1, hud.bossModules[i] ?? 1));
+                    return (
+                      <div className={`rc-defense-module ${offline ? 'offline' : ''}`} key={`${label}-${i}`}>
+                        <span>{label}</span>
+                        <div className="rc-fuel-bar">
+                          <div
+                            className={`rc-fuel-fill ${offline || pct < 0.34 ? 'low' : pct < 0.7 ? 'mid' : ''}`}
+                            style={{ width: `${Math.round(pct * 100)}%` }}
+                          />
+                        </div>
+                        <b>{offline ? 'ОТКАЗ' : `${Math.round(pct * 100)}%`}</b>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
           {isChase && settings.fuelOn && (
             <div className="rc-fuel">
               <div className="rc-fuel-head">
@@ -690,6 +832,66 @@ export const RocketCanvas: React.FC = () => {
           </div>
         </PanelCard>
 
+
+        {isBoss && (
+          <>
+            <PanelCard
+              title="Огневая платформа"
+              aside={<span className="rc-tag">{`УР. ${hud.bossLevel}`}</span>}
+            >
+              <button className="rc-btn-primary rc-btn--fire" onClick={firePrimary}>
+                {`🚀 ЗАЛП ${settings.bossSalvo}× ПО ДРЕДНОУТУ · ПКМ`}
+              </button>
+              <button
+                className="rc-btn-ghost rc-btn--wide"
+                onClick={() => engineRef.current?.launchBossMissile()}
+              >
+                🎯 ОДИНОЧНЫЙ ПУСК · ЛКМ
+              </button>
+              <div className="rc-substat">
+                <span>{hud.bossOver ? 'Рейд окончен' : `Фаза: ${bossPhaseLabel}`}</span>
+                <span>{bossReloadPct >= 1 ? 'Ячейки готовы' : `Перезарядка ${Math.round(bossReloadPct * 100)}%`}</span>
+              </div>
+              <div className="rc-help">
+                Клик по модулю назначает цель: ракета сама доворачивает на генератор, башню
+                или реактор. Зенитки дредноута сбивают ракеты на подлёте, а «ланцеты»
+                бьют по вашей платформе — держите её прочность выше нуля.
+              </div>
+            </PanelCard>
+
+            <PanelCard title="Рейд на дредноут">
+              <Slider label="Сложность" value={settings.bossDifficulty} min={1} max={5} step={1}
+                onChange={(v) => patch({ bossDifficulty: v })} />
+              <div className="rc-substat">
+                <span>Темп башен и «ланцетов»</span>
+                <span>{`уровень ${hud.bossLevel}`}</span>
+              </div>
+              <Slider label="Ракет в залпе" value={settings.bossSalvo} min={1} max={6} step={1}
+                unit=" ракет" onChange={(v) => patch({ bossSalvo: v })} />
+              <Segmented
+                value={String(settings.bossSalvo)}
+                options={BOSS_SALVO_PRESETS}
+                onChange={(v) => patch({ bossSalvo: Number(v) })}
+                columns={4}
+                ariaLabel="Пресеты залпа платформы"
+              />
+              <Slider label="Перезарядка платформы" value={settings.bossReload}
+                min={BOSS_RELOAD_MIN} max={BOSS_RELOAD_MAX} step={0.05} unit=" с"
+                onChange={(v) => patch({ bossReload: v })} />
+              <Slider label="Прочность платформы" value={settings.bossBaseHp}
+                min={BOSS_BASE_HP_MIN} max={BOSS_BASE_HP_MAX} step={10} unit=" HP"
+                onChange={(v) => patch({ bossBaseHp: v })} />
+              <div className="rc-actions-row two">
+                <button className="rc-btn-ghost" onClick={() => engineRef.current?.restartBoss()}>
+                  ↺ Новый рейд
+                </button>
+                <button className="rc-btn-ghost" onClick={() => engineRef.current?.nextBossLevel()}>
+                  ⏭ Уровень +1
+                </button>
+              </div>
+            </PanelCard>
+          </>
+        )}
 
         {isChase && (
           <>
@@ -763,6 +965,10 @@ export const RocketCanvas: React.FC = () => {
             <PanelCard title="Оборона">
               <Slider label="Сложность" value={settings.defenseDifficulty} min={1} max={5} step={1}
                 onChange={(v) => patch({ defenseDifficulty: v })} />
+              <div className="rc-substat">
+                <span>Волны идут отрядами</span>
+                <span>3–5 дронов + 1–2 ракетницы</span>
+              </div>
               <Slider label="Прочность корпуса" value={settings.defenseMaxHp} min={50} max={400} step={10}
                 unit=" HP" onChange={(v) => patch({ defenseMaxHp: v })} />
               <Slider label="Охлаждение зенитки" value={settings.defenseCooling} min={8} max={60} step={1}
@@ -978,7 +1184,11 @@ export const RocketCanvas: React.FC = () => {
 
 
       <div className="rc-hint">
-        {isDefense ? (
+        {isBoss ? (
+          <>
+            <b>ЛКМ</b> одиночный пуск · <b>ПКМ</b> залп веером · <kbd>Space</kbd> залп · <kbd>1</kbd>/<kbd>2</kbd> пуск · <kbd>P</kbd> пауза
+          </>
+        ) : isDefense ? (
           <>
             <b>ЛКМ</b> захват · <kbd>Q</kbd> кассета · <kbd>E</kbd> серия тяжёлых · <kbd>Space</kbd> пуск · <kbd>P</kbd> пауза
           </>
@@ -1001,6 +1211,29 @@ export const RocketCanvas: React.FC = () => {
         )}
         <span className="rc-hint-tail"> · <kbd>H</kbd> HUD</span>
       </div>
+
+      {isBoss && hud.bossOver && (
+        <div
+          className="rc-defense-restart rc-boss-restart"
+          onPointerDown={(e) => e.stopPropagation()}
+          onPointerMove={(e) => e.stopPropagation()}
+          onPointerUp={(e) => e.stopPropagation()}
+        >
+          <span>
+            {hud.bossVictory
+              ? `Дредноут уровня ${hud.bossLevel} уничтожен · очков ${hud.score} · платформа ${Math.round(bossBasePct * 100)}%`
+              : `Платформа уничтожена · уровень ${hud.bossLevel} · модулей сбито ${hud.bossModuleLabels.length - bossOnline}/${hud.bossModuleLabels.length || 5}`}
+          </span>
+          <button
+            className="rc-btn-primary"
+            onClick={() => (hud.bossVictory
+              ? engineRef.current?.nextBossLevel()
+              : engineRef.current?.restartBoss())}
+          >
+            {hud.bossVictory ? '⏭ Следующий уровень' : '↺ Новый рейд'}
+          </button>
+        </div>
+      )}
 
       {isDefense && hud.defenseOver && (
         <div

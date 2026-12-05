@@ -330,6 +330,176 @@ export class RocketAudio {
     }
   }
 
+  /* Старт рейда: низкая двухтональная сирена с рокотом. */
+  bossAlarm() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      [0, 0.42].forEach((delay, i) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        const base = i === 0 ? 148 : 118;
+        osc.frequency.setValueAtTime(base, t + delay);
+        osc.frequency.exponentialRampToValueAtTime(base * 1.6, t + delay + 0.16);
+        osc.frequency.exponentialRampToValueAtTime(base, t + delay + 0.36);
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.value = 900;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, t + delay);
+        g.gain.exponentialRampToValueAtTime(0.07, t + delay + 0.08);
+        g.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.4);
+        osc.connect(lp);
+        lp.connect(g);
+        g.connect(master);
+        osc.start(t + delay);
+        osc.stop(t + delay + 0.44);
+      });
+      if (this.noise) {
+        const src = ctx.createBufferSource();
+        src.buffer = this.noise;
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(600, t);
+        lp.frequency.exponentialRampToValueAtTime(160, t + 0.8);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.exponentialRampToValueAtTime(0.05, t + 0.12);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.85);
+        src.connect(lp);
+        lp.connect(g);
+        g.connect(master);
+        src.start(t, Math.random() * 0.4, 0.9);
+      }
+    } catch {
+      /* noop */
+    }
+  }
+
+  /* Попадание в купол: звенящий спад и короткий всплеск шума. */
+  shieldHit() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(920, t);
+      osc.frequency.exponentialRampToValueAtTime(210, t + 0.22);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.055, t);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.24);
+      osc.connect(g);
+      g.connect(master);
+      osc.start(t);
+      osc.stop(t + 0.26);
+      if (this.noise) {
+        const src = ctx.createBufferSource();
+        src.buffer = this.noise;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.Q.value = 1.4;
+        bp.frequency.setValueAtTime(1800, t);
+        bp.frequency.exponentialRampToValueAtTime(600, t + 0.18);
+        const ng = ctx.createGain();
+        ng.gain.setValueAtTime(0.04, t);
+        ng.gain.exponentialRampToValueAtTime(0.001, t + 0.2);
+        src.connect(bp);
+        bp.connect(ng);
+        ng.connect(master);
+        src.start(t, Math.random() * 0.7, 0.22);
+      }
+    } catch {
+      /* noop */
+    }
+  }
+
+  /* Щит пал: нисходящее арпеджио с провалом фильтра. */
+  shieldDown() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      [784, 523, 330, 196].forEach((freq, i) => {
+        const delay = i * 0.09;
+        const osc = ctx.createOscillator();
+        osc.type = i === 3 ? 'sawtooth' : 'triangle';
+        osc.frequency.setValueAtTime(freq, t + delay);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.72, t + delay + 0.24);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.05, t + delay);
+        g.gain.exponentialRampToValueAtTime(0.001, t + delay + 0.28);
+        osc.connect(g);
+        g.connect(master);
+        osc.start(t + delay);
+        osc.stop(t + delay + 0.3);
+      });
+      if (this.noise) {
+        const src = ctx.createBufferSource();
+        src.buffer = this.noise;
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(2200, t);
+        lp.frequency.exponentialRampToValueAtTime(220, t + 0.7);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.exponentialRampToValueAtTime(0.06, t + 0.1);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.75);
+        src.connect(lp);
+        lp.connect(g);
+        g.connect(master);
+        src.start(t, Math.random() * 0.3, 0.8);
+      }
+    } catch {
+      /* noop */
+    }
+  }
+
+  /* Гибель дредноута: длинный низкий гул с суб-синусом. */
+  coreBurst() {
+    const ctx = this.ctx;
+    const master = this.master;
+    if (!ctx || !master || this.muted) return;
+    try {
+      const t = ctx.currentTime;
+      if (this.noise) {
+        const src = ctx.createBufferSource();
+        src.buffer = this.noise;
+        src.loop = false;
+        const lp = ctx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(900, t);
+        lp.frequency.exponentialRampToValueAtTime(110, t + 1.3);
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.exponentialRampToValueAtTime(0.28, t + 0.06);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 1.4);
+        src.connect(lp);
+        lp.connect(g);
+        g.connect(master);
+        src.start(t, Math.random() * 0.2, 1.45);
+      }
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(62, t);
+      osc.frequency.exponentialRampToValueAtTime(26, t + 1.2);
+      const og = ctx.createGain();
+      og.gain.setValueAtTime(0.001, t);
+      og.gain.exponentialRampToValueAtTime(0.3, t + 0.05);
+      og.gain.exponentialRampToValueAtTime(0.001, t + 1.25);
+      osc.connect(og);
+      og.connect(master);
+      osc.start(t);
+      osc.stop(t + 1.3);
+    } catch {
+      /* noop */
+    }
+  }
+
   destroy() {
     try { this.engineSrc?.stop(); } catch { /* noop */ }
     try { void this.ctx?.close(); } catch { /* noop */ }

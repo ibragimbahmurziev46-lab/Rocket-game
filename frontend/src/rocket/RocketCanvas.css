@@ -78,7 +78,58 @@
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
 }
 
-/* ===== HUD: скрытие по H ===== */
+/* ===== Рейд на дредноут: холодный стальной космос с сиреневым акцентом ===== */
+.rc-root--boss {
+  --accent: #a855f7;
+  --accent2: #38bdf8;
+  --hot: #ff4d6d;
+  --warn: #ffc247;
+  --text: #edf1ff;
+  --dim: #a3aecb;
+}
+
+.rc-root--boss .rc-canvas { cursor: crosshair; }
+
+.rc-root--boss .rc-panel {
+  border-color: rgba(168, 85, 247, 0.4);
+  box-shadow: 0 18px 52px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+/* Плашки модулей — на тёмной палубе, чтобы цифры не тонули в звёздном фоне. */
+.rc-root--boss .rc-card,
+.rc-root--boss .rc-defense-modules {
+  background: rgba(10, 13, 28, 0.66);
+  border-color: rgba(168, 175, 215, 0.18);
+}
+
+/* Подписи модулей дредноута длиннее корабельных: «ГЕНЕРАТОР Л». */
+.rc-root--boss .rc-defense-module {
+  grid-template-columns: 76px minmax(0, 1fr) 52px;
+}
+
+.rc-root--boss .rc-chip {
+  color: #e9d5ff;
+  border-color: rgba(168, 85, 247, 0.62);
+  background: rgba(168, 85, 247, 0.16);
+}
+
+.rc-root--boss .rc-chip--empty,
+.rc-root--boss .rc-chip--pause {
+  color: #ffe2a8;
+  border-color: rgba(255, 194, 71, 0.72);
+  background: rgba(255, 194, 71, 0.16);
+}
+
+.rc-root--boss .rc-hint,
+.rc-root--boss .rc-toast {
+  background: rgba(8, 10, 24, 0.92);
+  border: 1px solid rgba(168, 85, 247, 0.42);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.52);
+}
+
+.rc-root--boss .rc-boss-restart { border-color: rgba(168, 85, 247, 0.55); }
+
+
 .rc-hud-btn,
 .rc-hud-restore {
   display: inline-flex;

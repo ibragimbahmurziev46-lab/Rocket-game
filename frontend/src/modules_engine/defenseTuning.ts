@@ -41,6 +41,45 @@ export const ROUTE_DIAGONAL_RISE = 0.16;
 export const ROUTE_DIAGONAL_MIN = 54;
 export const ROUTE_DIAGONAL_MAX = 190;
 
+/* --- Волны: тактические отряды --- */
+/* Отряд выходит целой пачкой: 3–5 дронов и 1–2 ракетницы в компактном клине. */
+export const SQUAD_DRONE_MIN = 3;
+export const SQUAD_DRONE_MAX = 5;
+export const SQUAD_LAUNCHER_MIN = 1;
+export const SQUAD_LAUNCHER_MAX = 2;
+/* Ширина фронта клина и глубина уступа между ведомыми, px. */
+export const SQUAD_FILE_GAP = 44;
+export const SQUAD_RANK_GAP = 24;
+/* Ракетницы идут второй линией: чуть позади и выше дронов. */
+export const SQUAD_LAUNCHER_DEPTH = 52;
+/* Небольшой разброс, чтобы ведомые не слипались в один пиксель. */
+export const SQUAD_JITTER = 4;
+/* Пауза между отрядами: несколько секунд, к финалу волн короче. */
+export const SQUAD_GAP_BASE = 2.6;
+export const SQUAD_GAP_MIN = 1.7;
+export const SQUAD_GAP_WAVE_STEP = 0.06;
+export const SQUAD_GAP_DIFF_STEP = 0.08;
+/* Если сцена заполнена, остаток отряда ждёт короткую паузу, а не теряется. */
+export const SQUAD_RETRY_GAP = 0.35;
+
+/* --- Плотность воздушных волн --- */
+/* Потолок держим в целевом коридоре: 12–16 дронов и 4–6 ракетниц.
+   Дальше сложность растёт не числом, а скоростью, прочностью и темпом огня. */
+export const WAVE_DRONES_BASE = 4;
+export const WAVE_DRONES_MAX = 16;
+/* К пятой волне база удваивается и упирается в потолок; стартовая волна мягче. */
+export const WAVE_DRONE_GROWTH = 3;
+/* Стартовая волна несёт одну ракетницу на сложности 1–2: ранний залп не должен
+   убивать крейсер до того, как игрок освоится. К пятой волне выходим на 5–6. */
+export const WAVE_LAUNCHERS_BASE = 1;
+export const WAVE_LAUNCHERS_MAX = 6;
+/* Каждая следующая волна добавляет одну ракетницу — к пятой их вдвое больше. */
+export const WAVE_LAUNCHER_EVERY = 1;
+
+/* --- Скорость вражеских дронов и ракетниц --- */
+/* +25 % к прежнему ходу: ПВО и тяжёлые ракеты всё ещё успевают перехватывать. */
+export const ENEMY_SPEED_MULT = 1.25;
+
 /* --- Вражеские корабли охранения --- */
 export const WARSHIP_HP_BASE = 96;
 /* Дистанция, на которой корабль охранения держится вдоль курса конвоя. */
